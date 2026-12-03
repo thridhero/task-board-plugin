@@ -1,10 +1,10 @@
 id = "open-task"
 name = "Task Board"
-version = "0.2.3"
+version = "0.2.4"
 description = "A local task board: title, details and status per card, a scheduled execution time, one-click hand-off to the coding agent, and a button that pulls GitHub Projects v2 issues into its columns."
 authors = ["open-task contributors"]
 license = "MIT"
-change-notes = "0.2.3 — column order is now yours and it persists: drop a card between two others (within a column or across columns) and that place is saved in .openidea/open-task/board.json, with an insertion line showing where it will land; dragging lifts the card with a shadow and tilt, highlights the whole target column with a dashed frame, and settles it into place. Older boards get their existing order once, so nothing jumps."
+change-notes = "0.2.3 — column order is now yours and it persists: drop a card between two others (within a column or across columns) and that place is saved in .openidea/open-task/board.json, with an insertion line showing where it will land; dragging lifts the card with a shadow and tilt, highlights the whole target column with a dashed frame, and settles it into place. Older boards get their existing order once, so nothing jumps. 0.2.4 — the board docks at the bottom with its button in the lower-left tool window bar instead of the main toolbar, and the button's icon draws again."
 categories = ["tools", "ai"]
 icon = "icons/plugin.svg"
 icon-dark = "icons/plugin-dark.svg"
@@ -31,10 +31,10 @@ schema = "settings.json"
 id = "board"
 title = "Task Board"
 icon = "icons/board.svg"
-location = "right"
-# The bottom section of the right dock: the board sits in the bottom-right corner
-# until the user drags it elsewhere (their own position wins from then on).
-secondary = true
+location = "bottom"
+# The bottom dock's button lands in the lower group of the left stripe (the
+# bottom-left corner). Dragging the button or using Move To overrides this,
+# and the user's own placement wins from then on.
 web = "web/index.html"
 
 # The detail form opens in the IDE's own modal dialog (API 1.18): its title bar,
@@ -95,7 +95,3 @@ command = "open"
 align = "right"
 priority = 1
 
-# A button in the main toolbar, so the board is one click away without Find Action.
-[[contributes.menus]]
-menu = "mainToolbar"
-command = "open"

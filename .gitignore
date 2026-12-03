@@ -4,5 +4,6 @@
 *.oiplugin
 .idea/
 .vs/
+/.openidea/
 .DS_Store
 Thumbs.db
