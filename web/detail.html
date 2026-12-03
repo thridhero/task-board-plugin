@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Task Details</title>
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./dialog.css" />
+    <script src="./markdown.js" defer></script>
+    <script src="./detail.js" defer></script>
+  </head>
+  <body class="dialog-page">
+    <div class="detail">
+      <div class="detail__body">
+        <div class="field">
+          <label class="field__label" id="label-title" for="field-title"></label>
+          <input type="text" class="control" id="field-title" maxlength="200" autocomplete="off" spellcheck="false" />
+        </div>
+
+        <div class="field">
+          <div class="field__row">
+            <label class="field__label" id="label-details" for="field-details"></label>
+            <div class="modes">
+              <button type="button" class="mode" id="details-edit"></button>
+              <button type="button" class="mode" id="details-preview"></button>
+            </div>
+          </div>
+          <textarea class="control control--area" id="field-details" rows="8" maxlength="20000" spellcheck="false"></textarea>
+          <div class="md" id="details-view"></div>
+          <p class="field__hint" id="details-hint"></p>
+        </div>
+
+        <div class="pair">
+          <div class="field">
+            <label class="field__label" id="label-status" for="field-status"></label>
+            <select class="control" id="field-status"></select>
+          </div>
+          <div class="field">
+            <label class="field__label" id="label-time" for="field-time"></label>
+            <input type="datetime-local" class="control" id="field-time" step="60" />
+          </div>
+        </div>
+
+        <div class="detail__row">
+          <p class="field__hint" id="time-hint"></p>
+          <button type="button" class="link-button" id="time-clear"></button>
+        </div>
+
+        <p class="detail__meta" id="detail-meta"></p>
+
+        <div class="detail__source" id="detail-source" hidden>
+          <span class="detail__source-text" id="detail-source-text"></span>
+          <button type="button" class="link-button" id="detail-source-open"></button>
+        </div>
+
+        <div class="conflict" id="detail-conflict" hidden>
+          <p class="conflict__text" id="conflict-text"></p>
+          <div class="conflict__actions">
+            <button type="button" class="button" id="conflict-mine"></button>
+            <button type="button" class="button button--primary" id="conflict-remote"></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="detail__foot">
+        <button type="button" class="button button--danger" id="detail-delete"></button>
+        <span class="detail__auto" id="detail-auto"></span>
+        <button type="button" class="button button--primary" id="detail-primary"></button>
+      </div>
+    </div>
+
+    <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+    <div class="loading" id="loading">
+      <span class="loading__text">Task Details</span>
+    </div>
+  </body>
+</html>

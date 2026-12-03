@@ -1,0 +1,1817 @@
+//! open-task — a local task board inside OpenIDEA.
+//!
+//! Cards carry a title, details and a status; each can have one execution time
+//! and can be handed to the IDE's coding agent. The board is a tool-window web
+//! view and the detail form is a dialog (API 1.18), so the plugin owns the data
+//! (storage), the scheduler (`on-schedule`) and the hand-off, and the two pages
+//! only draw what the plugin sends.
+
+mod base64;
+mod dispatch;
+mod github;
+mod i18n;
+mod model;
+mod protocol;
+mod shots;
+mod store;
+
+use openidea_plugin::host::Project;
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::{
+    Context, Error, Event, Invocation, LogLevel, NotificationAction, NotificationLevel, Plugin,
+    StatusItem, host, register_plugin,
+};
+
+use crate::model::{Board, Reject, Status, TaskFields, now_ms};
+
+/// The board's tool window; page messages are addressed to it.
+pub const VIEW: &str = "board";
+/// The dialog's id and page (`web/detail.html`, `[[contributes.dialogs]]`).
+pub const DETAIL: &str = "detail";
+/// The status bar item the plugin keeps up to date.
+pub const STATUS_ITEM: &str = "due";
+/// Storage marker: the one-time hint about where the board lives was shown.
+pub const ANNOUNCED: &str = "announced";
+/// Every command `plugin.toml` declares (a test checks the manifest against it).
+pub const COMMANDS: &[&str] = &[
+    "open",
+    "new-task",
+    "send-task",
+    "snooze-task",
+    "snooze-all",
+    "sync-now",
+    "connect-github",
+    "disconnect-github",
+];
+/// How far a snooze moves a task.
+pub const SNOOZE_MINUTES: u32 = 10;
+/// The setting holding the Projects v2 project (`owner/12` or its URL).
+pub const SETTING_PROJECT: &str = "sync.project";
+/// The setting holding the repositories a pull takes, comma separated.
+pub const SETTING_REPOS: &str = "sync.repos";
+/// Titles named in one aggregated due reminder.
+const REMINDER_TITLES: usize = 5;
+
+/// What the dialog is showing: the empty new-task form, or one task. `edit`
+/// says the form was asked for from the card menu, so the details open for
+/// typing instead of in their rendered preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DialogTarget {
+    New,
+    Task { id: String, edit: bool },
+}
+
+impl DialogTarget {
+    /// What the page is told to do with the form it gets.
+    fn intent(&self) -> &'static str {
+        match self {
+            Self::New | Self::Task { edit: true, .. } => "edit",
+            Self::Task { edit: false, .. } => "view",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct TaskBoard {
+    board: Board,
+    /// The invoking window's project: the board is kept in its `.openidea`.
+    /// `None` for a window without a project (the board is then global).
+    project: Option<Project>,
+    /// The project root the board (and the pages showing it) belong to.
+    scope: String,
+    /// The dialog's subject, kept while it is open: its page asks for the form
+    /// on load, and a command may switch it to another task.
+    dialog: Option<DialogTarget>,
+    /// The language the pages were last given, so a change of the IDE language
+    /// reaches them instead of waiting for a reload.
+    locale: String,
+}
+
+impl TaskBoard {
+    /// Every entry point starts from what is stored for the invoking window's
+    /// project, so several windows never drift apart even though each has its
+    /// own instance. The Settings page is re-read here too: a project typed in
+    /// while the board is open is picked up by the next click instead of waiting
+    /// for a reload.
+    fn sync(&mut self, project: Option<Project>) -> i64 {
+        self.project = project;
+        if let Some(project) = &self.project {
+            match project.root() {
+                Ok(root) => self.scope = root,
+                Err(error) => {
+                    host::log(LogLevel::Warn, &format!("open-task: could not resolve the project root: {error}"));
+                    self.project = None;
+                    self.scope.clear();
+                }
+            }
+        } else {
+            self.scope.clear();
+        }
+        self.board = store::load(self.project.as_ref());
+        self.apply_settings();
+        now_ms()
+    }
+
+    /// Writes the board into the project (or plugin storage without one); a
+    /// refused write falls back to what is stored, so the pages never show a
+    /// change the plugin could not keep.
+    fn save(&mut self) -> bool {
+        match store::save(self.project.as_ref(), &self.board) {
+            Ok(()) => true,
+            Err(error) => {
+                host::log(LogLevel::Warn, &format!("open-task: could not save the board: {error}"));
+                self.board = store::load(self.project.as_ref());
+                self.toast("error", &i18n::t("msg.error.storage"));
+                self.post_state();
+                false
+            }
+        }
+    }
+
+    fn post_state(&self) {
+        let message = protocol::state(&self.board, now_ms(), github::connected(), &self.scope);
+        let _ = host::post_view_message(VIEW, &message);
+    }
+
+    fn post_init(&mut self, nonce: Option<&str>) {
+        let tag = host::locale();
+        let message = protocol::init(
+            &tag,
+            i18n::page_strings(&tag),
+            &self.board,
+            now_ms(),
+            github::connected(),
+            &self.scope,
+            nonce,
+        );
+        let _ = host::post_view_message(VIEW, &message);
+        self.locale = tag;
+    }
+
+    /// Hands the dialog the form it should show: a fresh one, or the task's.
+    /// The screenshots of that task follow, one message each (an image is small
+    /// enough for the bridge on its own, a page full of them is not).
+    fn post_detail(&self, nonce: Option<&str>) {
+        let tag = host::locale();
+        let strings = i18n::page_strings(&tag);
+        let Some(target) = &self.dialog else { return };
+        match target {
+            DialogTarget::New => {
+                let _ = host::post_view_message(
+                    DETAIL,
+                    &protocol::detail_init(&tag, strings, None, now_ms(), target.intent(), &self.scope, nonce),
+                );
+            }
+            DialogTarget::Task { id, .. } => match self.board.task(id) {
+                Some(task) => {
+                    let message = protocol::detail_init(
+                        &tag,
+                        strings,
+                        Some(task),
+                        now_ms(),
+                        target.intent(),
+                        &self.scope,
+                        nonce,
+                    );
+                    let _ = host::post_view_message(DETAIL, &message);
+                    for reference in shots::refs(&task.details).into_iter().take(shots::MAX_PER_TASK) {
+                        if let Some(data) = shots::data_url(&reference) {
+                            let _ = host::post_view_message(
+                                DETAIL,
+                                &protocol::image(&reference, &data, &self.scope),
+                            );
+                        }
+                    }
+                }
+                None => {
+                    let _ = host::post_view_message(DETAIL, &protocol::detail_deleted(&self.scope));
+                }
+            },
+        }
+    }
+
+    fn post_task(&self, id: &str) {
+        if let Some(task) = self.board.task(id) {
+            let _ = host::post_view_message(DETAIL, &protocol::detail_task(task, &self.scope));
+        }
+    }
+
+    fn toast(&self, level: &str, message: &str) {
+        self.toast_to(VIEW, level, message);
+    }
+
+    fn toast_to(&self, view: &str, level: &str, message: &str) {
+        let _ = host::post_view_message(view, &protocol::toast(level, message, &self.scope));
+    }
+
+    /// Keeps the status bar item in the IDE's language. A board belongs to its
+    /// project now, so the item counts every open project's board (and the
+    /// global board when no project is open).
+    fn publish_status(&self) {
+        let tag = host::locale();
+        let now = now_ms();
+        let (total, due) = match host::projects() {
+            Ok(projects) if !projects.is_empty() => projects.iter().fold((0, 0), |(total, due), project| {
+                let board = store::peek(Some(project));
+                (total + board.total(), due + board.overdue_count(now))
+            }),
+            _ => {
+                let board = store::peek(None);
+                (board.total(), board.overdue_count(now))
+            }
+        };
+        let total_text = total.to_string();
+        let due_text = due.to_string();
+        let text = if due > 0 {
+            i18n::fmt_at(&tag, "msg.status.due", &[("total", &total_text), ("due", &due_text)])
+        } else {
+            i18n::fmt_at(&tag, "msg.status.idle", &[("total", &total_text)])
+        };
+        host::set_status_item(
+            STATUS_ITEM,
+            &StatusItem {
+                text,
+                tooltip: Some(i18n::t_at(&tag, "msg.status.tooltip")),
+                command: Some("open".to_owned()),
+            },
+        );
+    }
+
+    fn reject_text(&self, tag: &str, reject: Reject) -> String {
+        match reject {
+            Reject::EmptyTitle => i18n::t_at(tag, "msg.error.titleRequired"),
+            Reject::TitleTooLong => {
+                i18n::fmt_at(tag, "msg.error.titleTooLong", &[("n", &model::MAX_TITLE_CHARS.to_string())])
+            }
+            Reject::DetailsTooLong => {
+                i18n::fmt_at(tag, "msg.error.detailsTooLong", &[("n", &model::MAX_DETAILS_CHARS.to_string())])
+            }
+            Reject::TooManyTasks => i18n::fmt_at(tag, "msg.error.tooMany", &[("n", &model::MAX_TASKS.to_string())]),
+            Reject::NotFound => i18n::t_at(tag, "msg.error.noTask"),
+        }
+    }
+
+    /// One balloon per batch of due tasks, then silence: `notified_at` keeps a
+    /// later tick (or another window) from reminding again. Each project's
+    /// balloon is targeted at that project's window, so its buttons act on the
+    /// board the task belongs to.
+    fn remind(now: i64) {
+        let tag = host::locale();
+        match host::projects() {
+            Ok(projects) if !projects.is_empty() => {
+                for project in &projects {
+                    let board = store::load(Some(project));
+                    Self::remind_board(Some(project), board, now, &tag);
+                }
+            }
+            _ => {
+                let board = store::load(None);
+                Self::remind_board(None, board, now, &tag);
+            }
+        }
+    }
+
+    fn remind_board(project: Option<&Project>, mut board: Board, now: i64, tag: &str) {
+        let pending = board.reminders(now);
+        if pending.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = pending.iter().map(|task| task.id.clone()).collect();
+        let (title, body, actions) = if let [task] = pending.as_slice() {
+            (
+                i18n::t_at(tag, "msg.reminder.title"),
+                task.title.clone(),
+                vec![
+                    NotificationAction::new(i18n::t_at(tag, "msg.reminder.send"), "send-task")
+                        .argument(task.id.as_str()),
+                    NotificationAction::new(i18n::t_at(tag, "msg.reminder.snooze"), "snooze-task")
+                        .argument(task.id.as_str()),
+                    NotificationAction::new(i18n::t_at(tag, "msg.reminder.open"), "open")
+                        .argument(task.id.as_str()),
+                ],
+            )
+        } else {
+            (
+                i18n::fmt_at(tag, "msg.reminder.titleMany", &[("n", &ids.len().to_string())]),
+                pending.iter().take(REMINDER_TITLES).map(|task| task.title.as_str()).collect::<Vec<_>>().join("\n"),
+                vec![
+                    NotificationAction::new(i18n::t_at(tag, "msg.reminder.openBoard"), "open").argument("due"),
+                    NotificationAction::new(i18n::t_at(tag, "msg.reminder.snoozeAll"), "snooze-all"),
+                ],
+            )
+        };
+        let shown = match project {
+            Some(project) => project.notify(NotificationLevel::Warning, &title, &body, &actions),
+            None => host::notify_with_actions(NotificationLevel::Warning, &title, &body, &actions),
+        };
+        if let Err(error) = shown {
+            host::log(LogLevel::Warn, &format!("open-task: could not show the due reminder: {error}"));
+        }
+        board.mark_notified(now, &ids);
+        let _ = store::save(project, &board);
+    }
+
+    /// Points the dialog at `target` and brings it up. The message goes first:
+    /// an open dialog switches to the new subject instead of staying on the old
+    /// one (the host ignores a reveal of an already-open dialog), and a dialog
+    /// whose page still has to load asks for the form itself with `ready`.
+    fn open_dialog(&mut self, target: DialogTarget) -> Result<(), Error> {
+        self.dialog = Some(target);
+        self.post_detail(None);
+        host::reveal_view(DETAIL)
+    }
+
+    fn handle_board(&mut self, text: &str, tag: &str, ctx: &Invocation) {
+        use protocol::PageMessage;
+        let message = match protocol::parse(text) {
+            Ok(message) => message,
+            Err(error) => {
+                host::log(LogLevel::Warn, &format!("open-task: unreadable board message: {error}"));
+                self.toast("error", &i18n::t_at(tag, "msg.error.badRequest"));
+                return;
+            }
+        };
+        match message {
+            PageMessage::Ready(nonce) => self.post_init(nonce.as_deref()),
+            PageMessage::State => self.post_state(),
+            PageMessage::ClearDone => {
+                let now = now_ms();
+                let removed = self.board.clear_done(now);
+                if removed > 0 {
+                    let saved = self.save();
+                    self.post_state();
+                    self.publish_status();
+                    if saved {
+                        self.toast("info", &i18n::fmt_at(tag, "msg.info.cleared", &[("n", &removed.to_string())]));
+                    }
+                } else {
+                    self.post_state();
+                }
+            }
+            PageMessage::Move { id, status, before } => {
+                match self.board.move_task(now_ms(), &id, status, before.as_deref()) {
+                    Ok(()) => {
+                        self.save();
+                        self.post_state();
+                        self.publish_status();
+                        // An open form follows the card's new column.
+                        self.post_task(&id);
+                    }
+                    Err(_) => self.toast("error", &i18n::t_at(tag, "msg.error.noTask")),
+                }
+            }
+            PageMessage::Detail(id) => self.open_card(tag, id, false),
+            PageMessage::Edit(id) => self.open_card(tag, id, true),
+            PageMessage::Send(id) => self.send_to_agent(VIEW, tag, &id, now_ms(), ctx.project().is_some()),
+            PageMessage::Delete(id) => self.delete_card(tag, &id),
+            PageMessage::NewTask => {
+                if let Err(error) = self.open_dialog(DialogTarget::New) {
+                    host::log(LogLevel::Warn, &format!("open-task: could not open the new-task dialog: {error}"));
+                }
+            }
+            PageMessage::SyncNow => {
+                let feedback = self.run_sync(now_ms(), tag, &repo_hint(Some(ctx)));
+                self.toast(feedback.level(), feedback.text());
+            }
+            PageMessage::Connect => {
+                let feedback = self.connect(tag, &repo_hint(Some(ctx)));
+                self.toast(feedback.level(), feedback.text());
+                self.post_state();
+            }
+            _ => self.toast("error", &i18n::t_at(tag, "msg.error.badRequest")),
+        }
+    }
+
+    /// A card was activated, by a click on it or by the menu's two entries:
+    /// bring the dialog up on that task, in reading or editing intent.
+    fn open_card(&mut self, tag: &str, id: String, edit: bool) {
+        if self.board.task(&id).is_none() {
+            self.toast("error", &i18n::t_at(tag, "msg.error.noTask"));
+            return;
+        }
+        if let Err(error) = self.open_dialog(DialogTarget::Task { id, edit }) {
+            host::log(LogLevel::Warn, &format!("open-task: could not open the detail dialog: {error}"));
+        }
+    }
+
+    /// The card menu's hand-off and the dialog's send button are the same
+    /// action; only the page the feedback is reported on differs.
+    fn send_to_agent(&mut self, view: &str, tag: &str, id: &str, now: i64, project_open: bool) {
+        let outcome = dispatch::send_task(&mut self.board, now, id, project_open, tag);
+        if outcome.sent {
+            self.save();
+        }
+        self.post_state();
+        self.publish_status();
+        self.post_task(id);
+        self.toast_to(view, outcome.feedback.level(), outcome.feedback.text());
+    }
+
+    /// The card menu's delete: the card goes, and a dialog showing it closes
+    /// before it can autosave into a task that no longer exists.
+    fn delete_card(&mut self, tag: &str, id: &str) {
+        if !self.board.delete(now_ms(), id) {
+            self.toast("error", &i18n::t_at(tag, "msg.error.noTask"));
+            return;
+        }
+        let saved = self.save();
+        self.post_state();
+        self.publish_status();
+        if !saved {
+            return;
+        }
+        if matches!(&self.dialog, Some(DialogTarget::Task { id: open, .. }) if open == id) {
+            let _ = host::post_view_message(DETAIL, &protocol::detail_deleted(&self.scope));
+            self.dialog = None;
+        }
+        self.toast("info", &i18n::t_at(tag, "msg.info.deleted"));
+    }
+
+    fn handle_dialog(&mut self, text: &str, now: i64, project_open: bool, tag: &str) {
+        use protocol::PageMessage;
+        let message = match protocol::parse(text) {
+            Ok(message) => message,
+            Err(error) => {
+                host::log(LogLevel::Warn, &format!("open-task: unreadable detail message: {error}"));
+                self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.badRequest"));
+                return;
+            }
+        };
+        match message {
+            PageMessage::Ready(nonce) => self.post_detail(nonce.as_deref()),
+            PageMessage::Create(edit) => match self.board.create(now, fields_of(edit)) {
+                Ok(id) => {
+                    let saved = self.save();
+                    self.post_state();
+                    self.publish_status();
+                    if saved {
+                        self.dialog = Some(DialogTarget::Task { id: id.clone(), edit: true });
+                        if let Some(task) = self.board.task(&id).cloned() {
+                            let _ = host::post_view_message(
+                                DETAIL,
+                                &protocol::detail_created(&task, &self.scope),
+                            );
+                        }
+                        self.toast_to(DETAIL, "info", &i18n::t_at(tag, "msg.info.created"));
+                    }
+                }
+                Err(reject) => self.toast_to(DETAIL, "error", &self.reject_text(tag, reject)),
+            },
+            PageMessage::Update { id, edit } => match self.board.update(now, &id, fields_of(edit)) {
+                Ok(()) => {
+                    // Autosave: a write that failed already said so.
+                    self.save();
+                    self.post_state();
+                    self.publish_status();
+                    self.post_task(&id);
+                }
+                Err(reject) => self.toast_to(DETAIL, "error", &self.reject_text(tag, reject)),
+            },
+            PageMessage::Delete(id) => {
+                if self.board.delete(now, &id) {
+                    self.save();
+                    self.post_state();
+                    self.publish_status();
+                    let _ = host::post_view_message(DETAIL, &protocol::detail_deleted(&self.scope));
+                    self.dialog = None;
+                } else {
+                    self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.noTask"));
+                }
+            }
+            PageMessage::Send(id) => self.send_to_agent(DETAIL, tag, &id, now, project_open),
+            PageMessage::Snooze { id, minutes } => {
+                let minutes = minutes.unwrap_or(SNOOZE_MINUTES).clamp(1, 24 * 60);
+                let feedback = dispatch::snooze(&mut self.board, now, &id, minutes, tag);
+                self.save();
+                self.post_state();
+                self.publish_status();
+                self.post_task(&id);
+                self.toast_to(DETAIL, feedback.level(), feedback.text());
+            }
+            PageMessage::OpenUrl(url) => {
+                // A link in the rendered details. The page only makes http(s)
+                // links, and the host refuses anything else itself; this guard
+                // keeps a stray message from asking at all.
+                let url = url.trim();
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    if let Err(error) = host::open_url(url) {
+                        host::log(LogLevel::Warn, &format!("open-task: could not open {url}: {error}"));
+                    }
+                } else {
+                    host::log(LogLevel::Warn, &format!("open-task: refusing to open {url}"));
+                }
+            }
+            PageMessage::PasteImage(data_url) => self.paste_image(&data_url, tag),
+            PageMessage::ResolveConflict { id, take } => {
+                let take_remote = take.trim().eq_ignore_ascii_case("remote");
+                if github::resolve_conflict(&mut self.board, now, &id, take_remote) {
+                    self.save();
+                    self.post_state();
+                    self.post_task(&id);
+                    self.toast_to(DETAIL, "info", &i18n::t_at(tag, "msg.info.conflictResolved"));
+                } else {
+                    self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.noConflict"));
+                }
+            }
+            _ => self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.badRequest")),
+        }
+    }
+
+    /// Stores a screenshot pasted into the details field and hands the page the
+    /// reference to insert. The page also counts its own references; the open
+    /// task's stored ones are checked here again, because a page is not the
+    /// authority over what the plugin keeps.
+    fn paste_image(&mut self, data_url: &str, tag: &str) {
+        let target = match &self.dialog {
+            Some(DialogTarget::Task { id, .. }) => Some(id.clone()),
+            _ => None,
+        };
+        if let Some(id) = &target
+            && self.board.task(id).is_some_and(|task| shots::refs(&task.details).len() >= shots::MAX_PER_TASK)
+        {
+            self.toast_to(
+                DETAIL,
+                "error",
+                &i18n::fmt_at(tag, "msg.error.imageTooMany", &[("n", &shots::MAX_PER_TASK.to_string())]),
+            );
+            return;
+        }
+        let (extension, bytes) = match shots::decode(data_url) {
+            Ok((extension, bytes)) => (extension, bytes),
+            Err(shots::ImageReject::NotImage) => {
+                self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.imageType"));
+                return;
+            }
+            Err(shots::ImageReject::TooLarge) => {
+                let limit = (shots::MAX_BYTES / 1024).to_string();
+                self.toast_to(DETAIL, "error", &i18n::fmt_at(tag, "msg.error.imageTooLarge", &[("n", &limit)]));
+                return;
+            }
+        };
+        let prefix = target.unwrap_or_else(|| "new".to_owned());
+        match shots::save(&prefix, extension, &bytes, now_ms()) {
+            Ok((reference, shown)) => {
+                let _ = host::post_view_message(
+                    DETAIL,
+                    &protocol::image_added(&reference, &shown, &self.scope),
+                );
+            }
+            Err(error) => {
+                host::log(LogLevel::Warn, &format!("open-task: could not store the screenshot: {error}"));
+                self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.imageStore"));
+            }
+        }
+    }    /// One pull: read the project page by page, tell the page how far it got,
+    /// and answer with the line the toast shows. Nothing is reported as an
+    /// error the board cannot recover from: the next click simply tries again.
+    fn run_sync(&mut self, now: i64, tag: &str, repo_hint: &str) -> dispatch::Feedback {
+        if !github::connected() {
+            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.sync.noConfig"));
+        }
+        let _ = host::post_view_message(VIEW, &protocol::sync_start(&self.scope));
+        let mut failure = None;
+        let scope = self.scope.clone();
+        let counts = {
+            let project = self.project.as_ref();
+            let board = &mut self.board;
+            let mut progress = |page: u32| {
+                let _ = host::post_view_message(VIEW, &protocol::sync_progress(page, &scope));
+            };
+            match github::run(board, now, repo_hint, project, &mut progress) {
+                Ok(counts) => counts,
+                Err(error) => {
+                    board.sync.last_error = Some(error.message(tag));
+                    let _ = store::save(project, board);
+                    failure = Some(error);
+                    github::Counts::default()
+                }
+            }
+        };
+        self.post_state();
+        self.publish_status();
+
+        let Some(error) = failure else {
+            let _ = host::post_view_message(VIEW, &protocol::sync_done(&counts, &self.scope));
+            let text = if counts.quiet() {
+                i18n::t_at(tag, "msg.sync.quiet")
+            } else {
+                i18n::fmt_at(
+                    tag,
+                    "msg.sync.done",
+                    &[
+                        ("added", &counts.added.to_string()),
+                        ("updated", &counts.updated.to_string()),
+                        ("conflicts", &counts.conflicts.to_string()),
+                    ],
+                )
+            };
+            return dispatch::Feedback::Info(text);
+        };
+
+        let message = error.message(tag);
+        let _ = host::post_view_message(VIEW, &protocol::sync_failed(&message, &self.scope));
+        // A missing project setting is a prompt, not a failure worth a warning.
+        let level = if matches!(error, github::Failure::NotConnected | github::Failure::Config) {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        host::log(level, &format!("open-task: sync stopped: {message}"));
+        dispatch::Feedback::Error(message)
+    }
+
+    /// Asks for a token, keeps it in the secrets store and resolves the
+    /// project once, so the first click afterwards does not need the dialog.
+    fn connect(&mut self, tag: &str, repo_hint: &str) -> dispatch::Feedback {
+        let asked = match host::input(&i18n::t_at(tag, "msg.sync.tokenPrompt"), None) {
+            Ok(value) => value,
+            Err(Error::Denied(_)) => {
+                return dispatch::Feedback::Error(i18n::t_at(tag, "msg.error.syncDenied"));
+            }
+            Err(error) => {
+                return dispatch::Feedback::Error(i18n::fmt_at(
+                    tag,
+                    "msg.error.syncNetwork",
+                    &[("reason", &error.to_string())],
+                ));
+            }
+        };
+        let Some(value) = asked else {
+            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.sync.cancelled"));
+        };
+        let token = value.trim().to_owned();
+        if token.is_empty() {
+            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.sync.cancelled"));
+        }
+        if let Err(error) = host::secret_set(github::TOKEN_SECRET, &token) {
+            return dispatch::Feedback::Error(i18n::fmt_at(
+                tag,
+                "msg.error.syncNetwork",
+                &[("reason", &error.to_string())],
+            ));
+        }
+        let login = match github::viewer_login() {
+            Ok(login) => login,
+            Err(error) => {
+                let _ = host::secret_delete(github::TOKEN_SECRET);
+                return dispatch::Feedback::Error(error.message(tag));
+            }
+        };
+        self.board.sync.config.login = Some(login.clone());
+        self.board.sync.config.project_id = None;
+        self.board.sync.config.project_title = None;
+        if self.board.sync.config.project.trim().is_empty() {
+            self.board.sync.config.project = repo_hint.to_owned();
+        }
+        let _ = store::save(self.project.as_ref(), &self.board);
+        dispatch::Feedback::Info(i18n::fmt_at(tag, "msg.sync.connected", &[("login", &login)]))
+    }
+
+    /// Forgets the token; the cards stay, they just stop following GitHub.
+    fn disconnect(&mut self, tag: &str) -> dispatch::Feedback {
+        let _ = host::secret_delete(github::TOKEN_SECRET);
+        self.board.sync.config.login = None;
+        self.post_state();
+        dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.disconnected"))
+    }
+
+    /// Reads the two sync settings once, at activation. A setting the user filled
+    /// in wins over what the board stored (the IDE's Settings page is the
+    /// authority); an empty one leaves the stored value alone, because "connect"
+    /// derives a project from the open project's origin and the plugin cannot
+    /// write settings back.
+    fn apply_settings(&mut self) {
+        let project = host::setting_string(SETTING_PROJECT).unwrap_or_default();
+        let filter = host::setting_string(SETTING_REPOS).unwrap_or_default();
+        let mut changed = false;
+        if !project.trim().is_empty() && project.trim() != self.board.sync.config.project.trim() {
+            self.board.sync.config.project = project;
+            // A different project invalidates the resolved node id.
+            self.board.sync.config.project_id = None;
+            self.board.sync.config.project_title = None;
+            changed = true;
+        }
+        if !filter.trim().is_empty() && filter.trim() != self.board.sync.config.repo_filter.trim() {
+            self.board.sync.config.repo_filter = filter;
+            changed = true;
+        }
+        if changed {
+            let _ = store::save(self.project.as_ref(), &self.board);
+        }
+    }
+
+    /// Since the last message: a tick reaches them within a minute.
+    fn refresh_locale(&mut self) {
+        if host::locale() != self.locale {
+            self.post_init(None);
+            self.post_detail(None);
+        }
+    }
+
+    /// OpenIDEA decides whether a tool window is open, and a plugin cannot open
+    /// one from activation (there is no window there). So the board is docked
+    /// where it belongs and introduced once: a balloon with a button that runs
+    /// `open`, the same command the main-toolbar button and the status item use.
+    fn announce_once(&self) {
+        if matches!(host::storage::get(ANNOUNCED), Ok(Some(_))) {
+            return;
+        }
+        let tag = host::locale();
+        let action = NotificationAction::new(i18n::t_at(&tag, "msg.welcome.open"), "open");
+        let shown = host::notify_with_actions(
+            NotificationLevel::Info,
+            &i18n::t_at(&tag, "msg.welcome.title"),
+            &i18n::t_at(&tag, "msg.welcome.body"),
+            &[action],
+        );
+        // Mark it only when the balloon was accepted, so a refused one gets
+        // another chance the next time the plugin starts.
+        if shown.is_ok() {
+            let _ = host::storage::set(ANNOUNCED, "1");
+        }
+    }
+}
+
+fn fields_of(edit: protocol::EditRequest) -> TaskFields {
+    TaskFields {
+        title: edit.title,
+        details: edit.details,
+        status: edit.status.as_deref().and_then(Status::parse),
+        execute_at: edit.execute_at,
+    }
+}
+
+/// The open project's `owner/repo`, used when the sync's project setting is
+/// empty: the dialog then has a sensible default instead of a blank field.
+fn repo_hint(ctx: Option<&Invocation>) -> String {
+    let Some(project) = ctx.and_then(Invocation::project) else { return String::new() };
+    match project.vcs_remotes() {
+        Ok(remotes) => github::repo_from_remotes(&remotes),
+        Err(error) => {
+            host::log(LogLevel::Debug, &format!("open-task: no repository remotes to suggest: {error}"));
+            String::new()
+        }
+    }
+}
+
+impl Plugin for TaskBoard {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        self.sync(None);
+        self.locale = host::locale();
+        self.publish_status();
+        self.announce_once();
+        Ok(())
+    }
+
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        let now = self.sync(ctx.project());
+        let tag = host::locale();
+        self.refresh_locale();
+        match id {
+            "open" => {
+                host::reveal_view(VIEW)?;
+                if let Some(task) = arg.filter(|arg| !arg.is_empty() && *arg != "due") {
+                    if self.board.task(task).is_some()
+                        && let Err(error) = self.open_dialog(DialogTarget::Task { id: task.to_owned(), edit: false })
+                    {
+                        host::log(LogLevel::Warn, &format!("open-task: could not open the detail dialog: {error}"));
+                    }
+                }
+                Ok(None)
+            }
+            "new-task" => {
+                host::reveal_view(VIEW)?;
+                if let Err(error) = self.open_dialog(DialogTarget::New) {
+                    host::log(LogLevel::Warn, &format!("open-task: could not open the new-task dialog: {error}"));
+                }
+                Ok(None)
+            }
+            "send-task" => {
+                let Some(task) = arg.filter(|arg| !arg.is_empty()) else {
+                    return Ok(Some(i18n::t_at(&tag, "msg.error.noTask")));
+                };
+                let outcome = dispatch::send_task(&mut self.board, now, task, ctx.project().is_some(), &tag);
+                if outcome.sent {
+                    self.save();
+                }
+                self.post_state();
+                self.publish_status();
+                self.post_task(task);
+                Ok(Some(outcome.feedback.text().to_owned()))
+            }
+            "snooze-task" => {
+                let Some(task) = arg.filter(|arg| !arg.is_empty()) else {
+                    return Ok(Some(i18n::t_at(&tag, "msg.error.noTask")));
+                };
+                let feedback = dispatch::snooze(&mut self.board, now, task, SNOOZE_MINUTES, &tag);
+                self.save();
+                self.post_state();
+                self.publish_status();
+                self.post_task(task);
+                Ok(Some(feedback.text().to_owned()))
+            }
+            "snooze-all" => {
+                let moved = self.board.snooze_due(now, SNOOZE_MINUTES);
+                if moved > 0 {
+                    self.save();
+                    self.post_state();
+                    self.publish_status();
+                    return Ok(Some(i18n::fmt_at(
+                        &tag,
+                        "msg.info.snoozedAll",
+                        &[("n", &moved.to_string()), ("minutes", &SNOOZE_MINUTES.to_string())],
+                    )));
+                }
+                Ok(Some(i18n::t_at(&tag, "msg.info.nothingDue")))
+            }
+            "sync-now" => {
+                let feedback = self.run_sync(now, &tag, &repo_hint(Some(ctx)));
+                self.toast(feedback.level(), feedback.text());
+                Ok(Some(feedback.text().to_owned()))
+            }
+            "connect-github" => {
+                let feedback = self.connect(&tag, &repo_hint(Some(ctx)));
+                self.toast(feedback.level(), feedback.text());
+                Ok(Some(feedback.text().to_owned()))
+            }
+            "disconnect-github" => {
+                let feedback = self.disconnect(&tag);
+                self.toast(feedback.level(), feedback.text());
+                Ok(Some(feedback.text().to_owned()))
+            }
+            _ => Err(Error::NotFound(format!("command {id}"))),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+        if !events.iter().any(|event| matches!(event, Event::Scheduled)) {
+            return;
+        }
+        let now = now_ms();
+        self.refresh_locale();
+        self.publish_status();
+        Self::remind(now);
+    }
+}
+
+impl Views for TaskBoard {
+    fn render(&mut self, _view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
+        // Both surfaces are web pages: the host never asks for a declarative
+        // body, and this answer only covers a host that asks anyway.
+        Ok(View::message("Task Board"))
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != VIEW && view != DETAIL {
+            return Ok(());
+        }
+        let closed = event.closed();
+        let now = self.sync(ctx.project());
+        let tag = host::locale();
+        self.refresh_locale();
+        if view == DETAIL && closed {
+            // The dialog was closed: forget its subject, so the next `ready`
+            // does not reopen something stale.
+            self.dialog = None;
+            return Ok(());
+        }
+        let ViewEvent::Message(text) = event else {
+            return Ok(());
+        };
+        if view == DETAIL {
+            self.handle_dialog(&text, now, ctx.project().is_some(), &tag);
+        } else {
+            self.handle_board(&text, &tag, ctx);
+        }
+        Ok(())
+    }
+}
+
+register_plugin!(TaskBoard, views);
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+    use serde_json::Value;
+
+    /// The capabilities the board now needs: project storage plus the optional
+    /// GitHub and Agent grants most tests use.
+    fn test_host() -> MockHost {
+        MockHost::install().with_capabilities(&[
+            "storage",
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "secrets",
+            "vcs.read",
+            "net:api.github.com",
+        ])
+    }
+
+    fn activate(host: &MockHost) -> TaskBoard {
+        // Most tests count balloons; the first-run hint would add one.
+        let _ = openidea_plugin::host::storage::set(ANNOUNCED, "1");
+        let mut plugin = TaskBoard::default();
+        Plugin::activate(&mut plugin, &host.context("open-task")).unwrap();
+        plugin
+    }
+
+    fn page(host: &MockHost, plugin: &mut TaskBoard, view: &str, message: &str) {
+        Views::handle(plugin, view, ViewEvent::Message(message.to_owned()), &host.invocation()).unwrap();
+    }
+
+    fn board(host: &MockHost, plugin: &mut TaskBoard, message: &str) {
+        page(host, plugin, VIEW, message);
+    }
+
+    fn dialog(host: &MockHost, plugin: &mut TaskBoard, message: &str) {
+        page(host, plugin, DETAIL, message);
+    }
+
+    fn close_dialog(host: &MockHost, plugin: &mut TaskBoard) {
+        Views::handle(
+            plugin,
+            DETAIL,
+            ViewEvent::Other { kind: "closed".into(), data: "{}".into() },
+            &host.invocation(),
+        )
+        .unwrap();
+    }
+
+    fn messages_of(host: &MockHost, view: &str) -> Vec<Value> {
+        host.view_messages()
+            .into_iter()
+            .filter(|(target, _)| target == view)
+            .map(|(_, message)| serde_json::from_str(&message).expect("pages receive JSON"))
+            .collect()
+    }
+
+    fn latest_of(host: &MockHost, view: &str, op: &str) -> Option<Value> {
+        messages_of(host, view).into_iter().rev().find(|message| message["op"].as_str() == Some(op))
+    }
+
+    fn stored_board(host: &MockHost) -> Value {
+        if let Some(project) = host.invocation().project()
+            && let Ok(json) = project.read_file(store::PROJECT_FILE)
+        {
+            return serde_json::from_str(&json).unwrap();
+        }
+        let json = host.storage().get(store::KEY).cloned().expect("the board is saved");
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn send_calls(host: &MockHost) -> Rc<RefCell<Vec<Option<String>>>> {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        host.on_command(dispatch::AGENT_ACTION, move |argument| {
+            recorded.borrow_mut().push(argument.map(str::to_owned));
+            Ok(None)
+        });
+        calls
+    }
+
+    /* --------------------------------------------------------- GitHub pull */
+
+    /// A host that can talk to GitHub: the first request resolves the project
+    /// (the plugin caches its node id), the second answers the issues.
+    fn github_host(items: &str) -> MockHost {
+        let host =
+            test_host().with_capabilities(&[
+                "storage",
+                "project.read",
+                "project.write",
+                "secrets",
+                "vcs.read",
+                "net:api.github.com",
+            ]);
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
+        host.set_setting(SETTING_PROJECT, "\"acme/7\"");
+        let resolve = r#"{"data":{"organization":{"projectV2":{"id":"PVT_1","title":"Acme Roadmap"}},"user":null}}"#.to_owned();
+        let page = format!(
+            r#"{{"data":{{"node":{{"items":{{"totalCount":1,"pageInfo":{{"hasNextPage":false,"endCursor":""}},
+              "nodes":[{items}]}}}}}}}}"#
+        );
+        let pages = Rc::new(RefCell::new(vec![resolve, page]));
+        let queue = Rc::clone(&pages);
+        host.on_fetch(move |_| {
+            let mut pages = queue.borrow_mut();
+            let body = if pages.len() > 1 { pages.remove(0) } else { pages[0].clone() };
+            Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: body.into_bytes() })
+        });
+        host
+    }
+
+    fn an_issue() -> String {
+        r#"{"id":"PVTI_1","isArchived":false,"content":{"__typename":"Issue","number":1,"title":"Pulled from GitHub","body":"details from the issue","state":"OPEN","url":"https://github.com/acme/api/issues/1","updatedAt":"2024-01-01T12:00:00Z","repository":{"nameWithOwner":"acme/api"}},"status":{"name":"In Progress"}}"#.to_owned()
+    }
+
+    /// The button asks once and the board shows the cards it pulled.
+    #[test]
+    fn the_button_pulls_the_project_into_the_board() {
+        let host = github_host(&an_issue());
+        let mut plugin = activate(&host);
+
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+
+        let tasks = latest_of(&host, VIEW, "state").unwrap()["tasks"].as_array().unwrap().clone();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["title"].as_str(), Some("Pulled from GitHub"));
+        assert_eq!(tasks[0]["status"].as_str(), Some("doing"), "In Progress lands in the middle column");
+        assert_eq!(tasks[0]["external"]["repo"].as_str(), Some("acme/api"));
+        assert_eq!(tasks[0]["external"]["number"].as_u64(), Some(1));
+        assert!(latest_of(&host, VIEW, "sync-start").is_some(), "the page is told a pull started");
+        let done = latest_of(&host, VIEW, "sync-done").expect("a finished pull says what it changed");
+        assert_eq!(done["added"].as_u64(), Some(1));
+        let toast = latest_of(&host, VIEW, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("info"));
+        assert!(toast["message"].as_str().unwrap().contains('1'));
+        // The board keeps the token out of its own storage.
+        assert!(!stored_board(&host).to_string().contains("t0ken"));
+    }
+
+    /// Without a token the same button asks for one, and a dismissed prompt
+    /// changes nothing.
+    #[test]
+    fn the_button_connects_when_no_token_is_stored() {
+        let host = test_host().with_capabilities(&[
+            "storage",
+            "project.read",
+            "project.write",
+            "secrets",
+            "net:api.github.com",
+        ]);
+        host.set_setting(SETTING_PROJECT, "\"acme/7\"");
+        host.on_fetch(|request| {
+            let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or(b""));
+            assert!(body.contains("viewer"), "connecting asks who the token belongs to: {body}");
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"data":{"viewer":{"login":"octocat"}}}"#.to_vec(),
+            })
+        });
+        let mut plugin = activate(&host);
+        // A secret has to be declared before the plugin may write it.
+        host.declare_secret(github::TOKEN_SECRET);
+        host.answer_next_prompt(Some(&["t0ken"]));
+        board(&host, &mut plugin, r#"{"op":"connect"}"#);
+
+        let toast = latest_of(&host, VIEW, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("info"), "{toast}");
+        assert!(toast["message"].as_str().unwrap().contains("octocat"), "{toast}");
+        assert!(github::connected(), "the token reached the secrets store");
+        assert_eq!(plugin.board.sync.config.login.as_deref(), Some("octocat"));
+
+        // The page's next snapshot says the button now pulls.
+        board(&host, &mut plugin, r#"{"op":"state"}"#);
+        assert_eq!(latest_of(&host, VIEW, "state").unwrap()["sync"]["connected"].as_bool(), Some(true));
+    }
+
+    /// A dismissed prompt is not a failure to shout about, and stores nothing.
+    #[test]
+    fn a_dismissed_prompt_stores_no_token() {
+        let host = test_host().with_capabilities(&[
+            "storage",
+            "project.read",
+            "project.write",
+            "secrets",
+            "net:api.github.com",
+        ]);
+        host.declare_secret(github::TOKEN_SECRET);
+        let mut plugin = activate(&host);
+        host.answer_next_prompt(None);
+        board(&host, &mut plugin, r#"{"op":"connect"}"#);
+        let toast = latest_of(&host, VIEW, "toast").unwrap();
+        assert_eq!(toast["level"].as_str(), Some("error"));
+        assert!(!github::connected());
+        assert!(host.requests().is_empty());
+    }
+
+    /// The pull that cannot reach GitHub says so once and keeps the board.
+    #[test]
+    fn a_failed_pull_is_reported_and_changes_nothing() {
+        let host = test_host().with_capabilities(&[
+            "storage",
+            "project.read",
+            "project.write",
+            "secrets",
+            "net:api.github.com",
+        ]);
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
+        host.set_setting(SETTING_PROJECT, "\"acme/7\"");
+        host.on_fetch(|_| Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: Vec::new() }));
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Still here", None);
+
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+        let failed = latest_of(&host, VIEW, "sync-failed").expect("the page resets its button");
+        assert!(failed["message"].as_str().unwrap().contains("token"));
+        let toast = latest_of(&host, VIEW, "toast").unwrap();
+        assert_eq!(toast["level"].as_str(), Some("error"));
+        assert_eq!(stored_board(&host)["tasks"].as_array().map(Vec::len), Some(1), "nothing was dropped");
+    }
+
+    /// The dialog settles a conflict without a trip to GitHub.
+    #[test]
+    fn a_conflict_is_settled_from_the_detail_form() {
+        let host = github_host(&an_issue());
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+
+        // The user edits the card, then GitHub changes the same issue.
+        dialog(&host, &mut plugin, r#"{"op":"update","id":"1","title":"Mine now","details":"details from the issue","status":"doing"}"#);
+        plugin.board.task("1").unwrap();
+        let remote = r#"{"id":"PVTI_1","isArchived":false,"content":{"__typename":"Issue","number":1,"title":"Renamed on GitHub","body":"new body","state":"OPEN","url":"https://github.com/acme/api/issues/1","updatedAt":"2026-01-01T00:00:00Z","repository":{"nameWithOwner":"acme/api"}},"status":{"name":"Done"}}"#;
+        host.on_fetch(move |_| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: format!(
+                    r#"{{"data":{{"node":{{"items":{{"totalCount":1,"pageInfo":{{"hasNextPage":false,"endCursor":""}},"nodes":[{remote}]}}}}}}}}"#
+                )
+                .into_bytes(),
+            })
+        });
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+        let task = stored_board(&host)["tasks"][0].clone();
+        assert_eq!(task["title"].as_str(), Some("Mine now"), "the local edit stands");
+        assert_eq!(task["external"]["conflict"].as_bool(), Some(true));
+
+        // The form offers GitHub's version; taking it settles the card.
+        dialog(&host, &mut plugin, r#"{"op":"resolve-conflict","id":"1","take":"remote"}"#);
+        let settled = stored_board(&host)["tasks"][0].clone();
+        assert_eq!(settled["title"].as_str(), Some("Renamed on GitHub"));
+        assert_eq!(settled["status"].as_str(), Some("done"));
+        assert_eq!(settled["external"]["conflict"].as_bool(), Some(false), "a settled card carries no flag");
+        assert!(latest_of(&host, DETAIL, "task").is_some(), "the open form is refreshed");
+    }
+
+    /// A project typed into Settings while the board is open is used by the next
+    /// click: the plugin re-reads its settings on every entry point.
+    #[test]
+    fn a_project_set_after_activation_is_picked_up_without_a_reload() {
+        let host = github_host(&an_issue());
+        let mut plugin = activate(&host);
+        // The host's queue already holds the project's resolution and its
+        // issues; only the setting arrives late.
+        host.set_setting(SETTING_PROJECT, "\"\"");
+        board(&host, &mut plugin, r#"{"op":"state"}"#);
+
+        host.set_setting(SETTING_PROJECT, "\"acme/7\"");
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+        let tasks = latest_of(&host, VIEW, "state").unwrap()["tasks"].as_array().unwrap().clone();
+        assert_eq!(tasks.len(), 1, "the late setting reached the pull");
+        assert_eq!(plugin.board.sync.config.project_title.as_deref(), Some("Acme Roadmap"));
+    }
+
+    /// The status item and the page dictionary stay in the IDE's language.
+    #[test]
+    fn the_pull_speaks_the_ide_language() {
+        let host = github_host(&an_issue());
+        host.set_locale("zh-CN");
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+        let toast = latest_of(&host, VIEW, "toast").unwrap();
+        let text = toast["message"].as_str().unwrap();
+        assert!(text.starts_with("已同步"), "{text}");
+    }
+
+
+    fn create(host: &MockHost, plugin: &mut TaskBoard, title: &str, execute_at: Option<i64>) {
+        let execute = execute_at.map_or("null".to_owned(), |at| at.to_string());
+        dialog(host, plugin, &format!(r#"{{"op":"create","title":"{title}","details":"","executeAt":{execute}}}"#));
+    }
+
+    #[test]
+    fn the_board_opens_with_the_dictionary_the_tasks_and_the_plugins_clock() {
+        let host = test_host();
+        host.set_locale("zh-CN");
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"ready"}"#);
+        let init = latest_of(&host, VIEW, "init").expect("an init message");
+        assert_eq!(init["locale"].as_str(), Some("zh-CN"));
+        assert_eq!(init["strings"]["ui.new"].as_str(), Some("新建任务"));
+        assert_eq!(init["tasks"].as_array().map(Vec::len), Some(0));
+        assert!(init["now"].as_i64().unwrap() > 0, "the page compares against this clock");
+    }
+
+    #[test]
+    fn a_card_opens_the_detail_dialog_on_that_task() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Ship the notes", None);
+        board(&host, &mut plugin, r#"{"op":"detail","id":"1"}"#);
+        assert_eq!(host.revealed_views(), [DETAIL.to_owned()]);
+        let init = latest_of(&host, DETAIL, "init").expect("the dialog gets its form");
+        assert_eq!(init["task"]["id"].as_str(), Some("1"));
+        assert_eq!(init["task"]["title"].as_str(), Some("Ship the notes"));
+        assert_eq!(init["intent"].as_str(), Some("view"), "a click opens the form for reading");
+
+        // The page may ask again (its frame loads after the reveal).
+        dialog(&host, &mut plugin, r#"{"op":"ready"}"#);
+        let init = latest_of(&host, DETAIL, "init").expect("the dialog gets its form");
+        assert_eq!(init["task"]["id"].as_str(), Some("1"));
+    }
+
+    #[test]
+    fn the_card_menu_opens_the_form_for_editing() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Ship the notes", None);
+        close_dialog(&host, &mut plugin);
+        board(&host, &mut plugin, r#"{"op":"edit","id":"1"}"#);
+        assert_eq!(host.revealed_views(), [DETAIL.to_owned()]);
+        let init = latest_of(&host, DETAIL, "init").expect("the dialog gets its form");
+        assert_eq!(init["task"]["id"].as_str(), Some("1"));
+        assert_eq!(init["intent"].as_str(), Some("edit"), "the menu opens the fields, not the preview");
+
+        // A dialog already open switches to the new intent as well.
+        board(&host, &mut plugin, r#"{"op":"edit","id":"1"}"#);
+        assert_eq!(latest_of(&host, DETAIL, "init").unwrap()["intent"].as_str(), Some("edit"));
+    }
+
+    #[test]
+    fn a_card_can_be_deleted_from_its_menu() {
+        let host = test_host();
+        host.set_locale("zh-CN");
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "One", None);
+        create(&host, &mut plugin, "Two", None);
+        board(&host, &mut plugin, r#"{"op":"delete","id":"2"}"#);
+        assert_eq!(stored_board(&host)["tasks"].as_array().map(Vec::len), Some(1), "the card is gone");
+        assert_eq!(latest_of(&host, VIEW, "state").unwrap()["tasks"].as_array().map(Vec::len), Some(1));
+        assert_eq!(host.status_items()[STATUS_ITEM].text, "共 1 个任务", "the status bar follows the board");
+        let toast = latest_of(&host, VIEW, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("info"));
+        assert_eq!(toast["message"].as_str(), Some("已删除"));
+
+        board(&host, &mut plugin, r#"{"op":"delete","id":"2"}"#);
+        assert_eq!(latest_of(&host, VIEW, "toast").unwrap()["message"].as_str(), Some("找不到这个任务"));
+        assert!(latest_of(&host, VIEW, "state").is_some(), "the page is put back in step either way");
+    }
+
+    #[test]
+    fn deleting_from_the_board_closes_the_dialog_showing_that_task() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "One", None);
+        board(&host, &mut plugin, r#"{"op":"detail","id":"1"}"#);
+        board(&host, &mut plugin, r#"{"op":"delete","id":"1"}"#);
+        assert!(latest_of(&host, DETAIL, "deleted").is_some(), "the open form closes itself");
+        assert!(plugin.dialog.is_none(), "the plugin forgets the closed subject");
+    }
+
+    #[test]
+    fn the_new_task_button_opens_the_empty_form() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"new-task"}"#);
+        assert_eq!(host.revealed_views(), [DETAIL.to_owned()]);
+        dialog(&host, &mut plugin, r#"{"op":"ready"}"#);
+        let init = latest_of(&host, DETAIL, "init").expect("the dialog gets its form");
+        assert!(init["task"].is_null(), "an empty form, not a task");
+    }
+
+    #[test]
+    fn opening_a_card_that_is_not_there_is_reported() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"detail","id":"99"}"#);
+        assert!(host.revealed_views().is_empty());
+        assert_eq!(latest_of(&host, VIEW, "toast").unwrap()["message"].as_str(), Some("That task is not on the board"));
+    }
+
+    #[test]
+    fn creating_a_task_from_the_dialog_saves_it_and_switches_the_form_to_it() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        dialog(&host, &mut plugin, r#"{"op":"create","title":"Fix  the retry ","details":"notes","executeAt":1760000000000}"#);
+
+        let board_json = stored_board(&host);
+        assert_eq!(board_json["tasks"][0]["title"].as_str(), Some("Fix the retry"));
+        assert_eq!(board_json["tasks"][0]["status"].as_str(), Some("todo"));
+        assert_eq!(board_json["tasks"][0]["executeAt"].as_i64(), Some(1_760_000_000_000));
+        assert_eq!(board_json["nextId"].as_u64(), Some(2));
+
+        let created = latest_of(&host, DETAIL, "created").expect("the dialog switches to the new task");
+        assert_eq!(created["task"]["id"].as_str(), Some("1"));
+        assert_eq!(latest_of(&host, VIEW, "state").unwrap()["tasks"].as_array().map(Vec::len), Some(1));
+
+        // The dialog now holds that task: its page gets it again on a reload.
+        dialog(&host, &mut plugin, r#"{"op":"ready"}"#);
+        assert_eq!(latest_of(&host, DETAIL, "init").unwrap()["task"]["id"].as_str(), Some("1"));
+    }
+
+    #[test]
+    fn a_task_without_a_title_changes_nothing() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        dialog(&host, &mut plugin, r#"{"op":"create","title":"   "}"#);
+        assert!(host.storage().get(store::KEY).is_none(), "nothing was written");
+        let toast = latest_of(&host, DETAIL, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("error"));
+        assert_eq!(toast["message"].as_str(), Some("A task needs a title"));
+    }
+
+    #[test]
+    fn updating_a_task_keeps_it_and_moving_it_into_done_counts() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Write the notes", None);
+        dialog(&host, &mut plugin, r#"{"op":"update","id":"1","title":"Write the notes","details":"two paragraphs","status":"doing"}"#);
+        let board_json = stored_board(&host);
+        assert_eq!(board_json["tasks"][0]["details"].as_str(), Some("two paragraphs"));
+        assert_eq!(board_json["tasks"][0]["status"].as_str(), Some("doing"));
+        // The dialog keeps its meta line current.
+        assert_eq!(latest_of(&host, DETAIL, "task").unwrap()["task"]["status"].as_str(), Some("doing"));
+
+        dialog(&host, &mut plugin, r#"{"op":"update","id":"1","title":"Write the notes","details":"","status":"done","executeAt":null}"#);
+        let item = host.status_items().get(STATUS_ITEM).cloned().unwrap();
+        assert_eq!(item.text, "1 tasks", "a done task is not due, and the counts follow");
+    }
+
+    #[test]
+    fn a_drop_keeps_the_place_it_was_given_in_the_saved_board() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "One", None);
+        create(&host, &mut plugin, "Two", None);
+        create(&host, &mut plugin, "Three", None);
+
+        // Three is dropped before One, inside the same column.
+        board(&host, &mut plugin, r#"{"op":"move","id":"3","status":"todo","before":"1"}"#);
+        let mut placed: Vec<(i64, String)> = stored_board(&host)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| (task["order"].as_i64().unwrap(), task["id"].as_str().unwrap().to_owned()))
+            .collect();
+        placed.sort();
+        assert_eq!(placed, vec![(0, "3".to_owned()), (1, "1".to_owned()), (2, "2".to_owned())]);
+
+        // And it can be moved to another column, at its end.
+        board(&host, &mut plugin, r#"{"op":"move","id":"1","status":"doing"}"#);
+        let board_json = stored_board(&host);
+        let moved = board_json["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"].as_str() == Some("1"))
+            .unwrap();
+        assert_eq!(moved["status"].as_str(), Some("doing"));
+        assert_eq!(moved["order"].as_i64(), Some(0));
+        assert!(latest_of(&host, VIEW, "state").is_some(), "the board is redrawn");
+    }
+
+    #[test]
+    fn deleting_closes_the_form_and_clearing_done_removes_what_it_says() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "One", None);
+        create(&host, &mut plugin, "Two", None);
+        dialog(&host, &mut plugin, r#"{"op":"delete","id":"2"}"#);
+        assert_eq!(stored_board(&host)["tasks"].as_array().map(Vec::len), Some(1));
+        assert!(latest_of(&host, DETAIL, "deleted").is_some(), "the dialog closes itself");
+
+        dialog(&host, &mut plugin, r#"{"op":"delete","id":"2"}"#);
+        assert_eq!(latest_of(&host, DETAIL, "toast").unwrap()["message"].as_str(), Some("That task is not on the board"));
+
+        dialog(&host, &mut plugin, r#"{"op":"update","id":"1","title":"One","status":"done"}"#);
+        board(&host, &mut plugin, r#"{"op":"clear-done"}"#);
+        assert_eq!(stored_board(&host)["tasks"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn sending_hands_the_title_and_details_to_the_agent_and_marks_the_task() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        let calls = send_calls(&host);
+        create(&host, &mut plugin, "Fix the retry", None);
+        dialog(&host, &mut plugin, r#"{"op":"update","id":"1","title":"Fix the retry","details":"three failures"}"#);
+        dialog(&host, &mut plugin, r#"{"op":"send","id":"1"}"#);
+
+        assert_eq!(calls.borrow().as_slice(), [Some("Fix the retry\n\nthree failures".to_owned())]);
+        let task = &stored_board(&host)["tasks"][0];
+        assert!(task["sentAt"].as_i64().is_some(), "the board shows when it went out");
+        assert!(latest_of(&host, DETAIL, "task").unwrap()["task"]["sentAt"].as_i64().is_some());
+        let toast = latest_of(&host, DETAIL, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("info"));
+        assert!(toast["message"].as_str().unwrap().contains("agent"));
+    }
+
+    #[test]
+    fn the_card_menu_sends_a_task_to_the_agent() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        let calls = send_calls(&host);
+        create(&host, &mut plugin, "Fix the retry", None);
+        dialog(&host, &mut plugin, r#"{"op":"update","id":"1","title":"Fix the retry","details":"three failures"}"#);
+
+        board(&host, &mut plugin, r#"{"op":"send","id":"1"}"#);
+        assert_eq!(calls.borrow().as_slice(), [Some("Fix the retry\n\nthree failures".to_owned())]);
+        assert!(stored_board(&host)["tasks"][0]["sentAt"].as_i64().is_some(), "the board keeps the mark");
+        let state = latest_of(&host, VIEW, "state").expect("the board is refreshed");
+        assert!(state["tasks"][0]["sentAt"].as_i64().is_some());
+        let toast = latest_of(&host, VIEW, "toast").expect("the board reports the hand-off");
+        assert_eq!(toast["level"].as_str(), Some("info"));
+        assert!(toast["message"].as_str().unwrap().contains("agent"));
+
+        board(&host, &mut plugin, r#"{"op":"send","id":"99"}"#);
+        assert_eq!(calls.borrow().len(), 1, "a card that is gone is not sent");
+        assert_eq!(latest_of(&host, VIEW, "toast").unwrap()["message"].as_str(), Some("That task is not on the board"));
+    }
+
+    #[test]
+    fn sending_is_refused_when_the_action_capability_is_missing() {
+        let host = test_host().with_capabilities(&["storage", "project.read", "project.write"]);
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Fix the retry", None);
+        dialog(&host, &mut plugin, r#"{"op":"send","id":"1"}"#);
+        let task = &stored_board(&host)["tasks"][0];
+        assert!(task["sentAt"].is_null(), "a refused hand-off is never marked sent");
+        let toast = latest_of(&host, DETAIL, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("error"));
+        assert_eq!(toast["message"].as_str(), Some("Grant “Run IDE actions” in Settings › Plugins"));
+    }
+
+    #[test]
+    fn sending_is_refused_without_an_open_project() {
+        let host = test_host();
+        host.set_project_root(None);
+        let mut plugin = activate(&host);
+        let calls = send_calls(&host);
+        create(&host, &mut plugin, "Fix the retry", None);
+        dialog(&host, &mut plugin, r#"{"op":"send","id":"1"}"#);
+        assert!(calls.borrow().is_empty(), "the IDE action would be skipped silently, so it is not attempted");
+        assert!(stored_board(&host)["tasks"][0]["sentAt"].is_null());
+        assert_eq!(
+            latest_of(&host, DETAIL, "toast").unwrap()["message"].as_str(),
+            Some("Open a project first: agent tasks belong to one")
+        );
+    }
+
+    #[test]
+    fn snoozing_from_the_dialog_moves_the_time_and_asks_again() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        let past = now_ms() - 60_000;
+        create(&host, &mut plugin, "Due", Some(past));
+        Plugin::handle_events(&mut plugin, &[Event::Scheduled], &host.invocation());
+        dialog(&host, &mut plugin, r#"{"op":"snooze","id":"1","minutes":15}"#);
+        let task = &stored_board(&host)["tasks"][0];
+        assert!(task["executeAt"].as_i64().unwrap() > now_ms());
+        assert!(task["notifiedAt"].is_null(), "a new time deserves a new reminder");
+        assert!(latest_of(&host, DETAIL, "toast").unwrap()["message"].as_str().unwrap().contains("15"));
+    }
+
+    #[test]
+    fn a_markdown_link_opens_in_the_browser_and_nothing_else_does() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        dialog(&host, &mut plugin, r#"{"op":"open-url","url":"https://example.com/pr/128"}"#);
+        assert_eq!(host.opened_urls(), ["https://example.com/pr/128"]);
+
+        dialog(&host, &mut plugin, r#"{"op":"open-url","url":"file:///c:/secret.txt"}"#);
+        assert_eq!(host.opened_urls().len(), 1, "only http(s) URLs reach the browser");
+    }
+
+    /// A PNG header alone: enough for the magic check, and the same bytes come
+    /// back out of the store.
+    const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    fn tiny_png() -> String {
+        format!("data:image/png;base64,{}", crate::base64::encode(TINY_PNG))
+    }
+
+    #[test]
+    fn a_pasted_screenshot_is_stored_next_to_the_plugin_and_shown_in_the_dialog() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Ship the notes", None);
+        let data = tiny_png();
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"paste-image","dataUrl":"{data}"}}"#));
+
+        let added = latest_of(&host, DETAIL, "image-added").expect("the page is told what to insert");
+        let reference = added["ref"].as_str().unwrap().to_owned();
+        assert!(reference.starts_with("open-task:shot-1-"), "{reference}");
+        assert!(reference.ends_with(".png"), "{reference}");
+        let name = reference.trim_start_matches("open-task:");
+        let path = format!("{}/{}", host::fs::plugin_dir().unwrap(), name);
+        assert_eq!(host::fs::read_bytes(&path).unwrap(), TINY_PNG, "the pixels are on disk");
+
+        // The page inserts the reference and autosaves it into the details.
+        let details = serde_json::to_string(&format!("复现步骤\n\n![截图]({reference})")).unwrap();
+        dialog(
+            &host,
+            &mut plugin,
+            &format!(r#"{{"op":"update","id":"1","title":"Ship the notes","details":{details}}}"#),
+        );
+        let stored = stored_board(&host);
+        let details = stored["tasks"][0]["details"].as_str().unwrap();
+        assert!(details.contains(&reference), "{details}");
+
+        // Opening the form again hands the pixels to the preview.
+        dialog(&host, &mut plugin, r#"{"op":"ready"}"#);
+        let image = latest_of(&host, DETAIL, "image").expect("the preview gets the pixels");
+        assert_eq!(image["ref"].as_str(), Some(reference.as_str()));
+        assert!(image["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn a_paste_that_is_not_a_small_image_is_refused() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "One", None);
+        dialog(&host, &mut plugin, r#"{"op":"paste-image","dataUrl":"data:text/plain;base64,aGk="}"#);
+        let toast = latest_of(&host, DETAIL, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("error"));
+        assert_eq!(toast["message"].as_str(), Some("That paste is not an image the board can keep"));
+        assert!(latest_of(&host, DETAIL, "image-added").is_none(), "nothing was stored");
+
+        let big = format!("data:image/png;base64,{}", crate::base64::encode(&{
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.resize(shots::MAX_BYTES + 1, 0);
+            bytes
+        }));
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"paste-image","dataUrl":"{big}"}}"#));
+        assert_eq!(
+            latest_of(&host, DETAIL, "toast").unwrap()["message"].as_str(),
+            Some("An image holds at most 300 KB")
+        );
+    }
+
+    #[test]
+    fn a_task_holds_at_most_four_screenshots() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "One", None);
+        let four = "![a](open-task:shot-1.png)\n![b](open-task:shot-2.png)\n![c](open-task:shot-3.png)\n![d](open-task:shot-4.png)";
+        let details = serde_json::to_string(four).unwrap();
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"update","id":"1","title":"One","details":{details}}}"#));
+
+        let data = tiny_png();
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"paste-image","dataUrl":"{data}"}}"#));
+        assert!(latest_of(&host, DETAIL, "image-added").is_none(), "the fifth is refused");
+        assert_eq!(
+            latest_of(&host, DETAIL, "toast").unwrap()["message"].as_str(),
+            Some("A task holds at most 4 screenshots")
+        );
+    }
+
+    #[test]
+    fn a_new_form_keeps_the_screenshots_it_pasted() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        let data = tiny_png();
+        board(&host, &mut plugin, r#"{"op":"new-task"}"#);
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"paste-image","dataUrl":"{data}"}}"#));
+        let reference = latest_of(&host, DETAIL, "image-added").expect("the form gets the reference")["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(reference.starts_with("open-task:shot-new-"), "an unsaved form names the shots after itself: {reference}");
+        assert!(host::fs::plugin_dir().is_ok(), "the private directory is there without a task");
+
+        // Creating the task with that reference keeps it, and the dialog shows it.
+        let details = serde_json::to_string(&format!("![截图]({reference})")).unwrap();
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"create","title":"From a form","details":{details}}}"#));
+        let created = latest_of(&host, DETAIL, "created").unwrap();
+        assert!(created["task"]["details"].as_str().unwrap().contains(&reference));
+        dialog(&host, &mut plugin, r#"{"op":"ready"}"#);
+        assert_eq!(latest_of(&host, DETAIL, "image").unwrap()["ref"].as_str(), Some(reference.as_str()));
+    }
+
+    #[test]
+    fn the_agent_is_given_the_screenshot_path() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        let calls = send_calls(&host);
+        create(&host, &mut plugin, "Bug", None);
+        let data = tiny_png();
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"paste-image","dataUrl":"{data}"}}"#));
+        let reference = latest_of(&host, DETAIL, "image-added").unwrap()["ref"].as_str().unwrap().to_owned();
+        let details = serde_json::to_string(&format!("步骤\n\n![截图]({reference})")).unwrap();
+        dialog(&host, &mut plugin, &format!(r#"{{"op":"update","id":"1","title":"Bug","details":{details}}}"#));
+        dialog(&host, &mut plugin, r#"{"op":"send","id":"1"}"#);
+
+        let text = calls.borrow()[0].clone().expect("the hand-off carries the task");
+        assert!(text.starts_with("Bug\n\n步骤"), "{text}");
+        assert!(text.contains("[screenshot: "), "{text}");
+        assert!(text.contains(&reference.trim_start_matches("open-task:").to_owned()), "{text}");
+        assert!(!text.contains("open-task:"), "{text}");
+    }
+
+    #[test]
+    fn a_closed_dialog_forgets_its_task() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Ship the notes", None);
+        board(&host, &mut plugin, r#"{"op":"detail","id":"1"}"#);
+        close_dialog(&host, &mut plugin);
+        // The next dialog starts from an empty form, not from the closed task.
+        board(&host, &mut plugin, r#"{"op":"new-task"}"#);
+        let init = latest_of(&host, DETAIL, "init").expect("the dialog gets its form");
+        assert!(init["task"].is_null(), "the closed task is not carried over");
+    }
+
+    #[test]
+    fn a_message_the_plugin_does_not_understand_is_reported_and_harmless() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        dialog(&host, &mut plugin, r#"{"op":"explode"}"#);
+        let toast = latest_of(&host, DETAIL, "toast").expect("a toast");
+        assert_eq!(toast["level"].as_str(), Some("error"));
+        assert_eq!(toast["message"].as_str(), Some("The board sent a request the plugin does not know"));
+        assert!(host.storage().get(store::KEY).is_none());
+    }
+
+    #[test]
+    fn a_due_task_is_announced_once_with_three_buttons() {
+        let host = test_host();
+        host.set_locale("en");
+        let mut plugin = activate(&host);
+        create(&host, &mut plugin, "Ship the notes", Some(now_ms() - 1_000));
+        Plugin::handle_events(&mut plugin, &[Event::Scheduled], &host.invocation());
+
+        let balloons = host.project_notifications();
+        assert_eq!(balloons.len(), 1);
+        assert_eq!(balloons[0].0, "/project");
+        assert_eq!(balloons[0].1.notification.title, "A task is due");
+        assert_eq!(balloons[0].1.notification.body, "Ship the notes");
+        let actions = &balloons[0].1.actions;
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0].command, "send-task");
+        assert_eq!(actions[0].argument.as_deref(), Some("1"));
+        assert_eq!(actions[1].command, "snooze-task");
+        assert_eq!(actions[2].command, "open");
+
+        Plugin::handle_events(&mut plugin, &[Event::Scheduled], &host.invocation());
+        assert_eq!(host.project_notifications().len(), 1, "a second tick stays quiet");
+    }
+
+    #[test]
+    fn several_due_tasks_share_one_reminder_that_opens_the_board() {
+        let host = test_host();
+        host.set_locale("zh-CN");
+        let mut plugin = activate(&host);
+        let past = now_ms() - 60_000;
+        create(&host, &mut plugin, "第一条", Some(past));
+        create(&host, &mut plugin, "第二条", Some(past));
+        Plugin::handle_events(&mut plugin, &[Event::Scheduled], &host.invocation());
+
+        let balloons = host.project_notifications();
+        assert_eq!(balloons.len(), 1);
+        assert_eq!(balloons[0].0, "/project");
+        assert_eq!(balloons[0].1.notification.title, "2 个任务到时间执行");
+        assert!(balloons[0].1.notification.body.contains("第一条"));
+        assert!(balloons[0].1.notification.body.contains("第二条"));
+        let actions = &balloons[0].1.actions;
+        assert_eq!(actions.len(), 2);
+        assert_eq!((actions[0].command.as_str(), actions[0].argument.as_deref()), ("open", Some("due")));
+        assert_eq!(actions[1].command, "snooze-all");
+    }
+
+    #[test]
+    fn the_commands_that_a_notification_runs_do_their_job() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        let calls = send_calls(&host);
+        create(&host, &mut plugin, "Due one", Some(now_ms() - 1_000));
+
+        let feedback = Plugin::run_command(&mut plugin, "send-task", &host.invocation(), Some("1")).unwrap();
+        assert_eq!(calls.borrow().as_slice(), [Some("Due one".to_owned())]);
+        assert!(feedback.unwrap().contains("agent"));
+
+        let snoozed = Plugin::run_command(&mut plugin, "snooze-task", &host.invocation(), Some("1")).unwrap();
+        assert_eq!(snoozed.as_deref(), Some("Reminder moved 10 minutes ahead"));
+
+        Plugin::run_command(&mut plugin, "open", &host.invocation(), Some("1")).unwrap();
+        assert!(host.revealed_views().contains(&VIEW.to_owned()));
+        assert!(host.revealed_views().contains(&DETAIL.to_owned()), "a command opens the task's dialog too");
+
+        let missing = Plugin::run_command(&mut plugin, "send-task", &host.invocation(), None).unwrap();
+        assert_eq!(missing.as_deref(), Some("That task is not on the board"));
+        assert!(matches!(
+            Plugin::run_command(&mut plugin, "nope", &host.invocation(), None),
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn snoozing_all_moves_every_due_task_and_says_how_many() {
+        let host = test_host();
+        let mut plugin = activate(&host);
+        let past = now_ms() - 60_000;
+        create(&host, &mut plugin, "One", Some(past));
+        create(&host, &mut plugin, "Two", Some(past));
+        create(&host, &mut plugin, "Later", Some(now_ms() + 3_600_000));
+        let message = Plugin::run_command(&mut plugin, "snooze-all", &host.invocation(), None).unwrap().unwrap();
+        assert_eq!(message, "2 tasks moved 10 minutes ahead");
+        let board_json = stored_board(&host);
+        let later = board_json["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|task| task["executeAt"].as_i64().unwrap() > now_ms())
+            .count();
+        assert_eq!(later, 3, "the task that was not due kept its own time, ahead of the past two");
+        assert_eq!(
+            Plugin::run_command(&mut plugin, "snooze-all", &host.invocation(), None).unwrap().as_deref(),
+            Some("No task is due")
+        );
+    }
+
+    #[test]
+    fn the_status_bar_item_speaks_the_ide_language_and_counts_due_tasks() {
+        let host = test_host();
+        host.set_locale("zh-CN");
+        let mut plugin = activate(&host);
+        assert_eq!(host.status_items()[STATUS_ITEM].text, "共 0 个任务");
+        create(&host, &mut plugin, "到期", Some(now_ms() - 1_000));
+        create(&host, &mut plugin, "以后", Some(now_ms() + 3_600_000));
+        let item = host.status_items()[STATUS_ITEM].clone();
+        assert_eq!(item.text, "共 2 个任务 · 1 个到期");
+        assert_eq!(item.command.as_deref(), Some("open"));
+    }
+
+    #[test]
+    fn a_language_change_reaches_both_pages_within_a_tick() {
+        let host = test_host();
+        host.set_locale("en");
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"ready"}"#);
+        create(&host, &mut plugin, "One", None);
+        board(&host, &mut plugin, r#"{"op":"detail","id":"1"}"#);
+        assert_eq!(latest_of(&host, VIEW, "init").unwrap()["locale"].as_str(), Some("en"));
+
+        host.set_locale("zh-CN");
+        Plugin::handle_events(&mut plugin, &[Event::Scheduled], &host.invocation());
+        assert_eq!(latest_of(&host, VIEW, "init").unwrap()["locale"].as_str(), Some("zh-CN"));
+        assert_eq!(latest_of(&host, DETAIL, "init").unwrap()["locale"].as_str(), Some("zh-CN"));
+    }
+
+    #[test]
+    fn the_first_start_points_at_the_board_once() {
+        let host = test_host();
+        host.set_locale("en");
+        let mut plugin = TaskBoard::default();
+        Plugin::activate(&mut plugin, &host.context("open-task")).unwrap();
+        let balloons = host.notifications_with_actions();
+        assert_eq!(balloons.len(), 1);
+        assert_eq!(balloons[0].notification.title, "Task Board is ready");
+        assert_eq!(balloons[0].actions.len(), 1);
+        assert_eq!(balloons[0].actions[0].command, "open");
+        assert!(host.storage().contains_key(ANNOUNCED));
+
+        let mut again = TaskBoard::default();
+        Plugin::activate(&mut again, &host.context("open-task")).unwrap();
+        assert_eq!(host.notifications_with_actions().len(), 1, "the hint is shown once");
+    }
+
+    /// The manifest is the contract with the IDE: a command a notification
+    /// names but the manifest does not declare fails at runtime, and a path
+    /// that does not exist fails the install.
+    #[test]
+    fn the_manifest_declares_everything_the_code_uses() {
+        let manifest = include_str!("../plugin.toml");
+        for command in COMMANDS {
+            let entry = format!("[[contributes.commands]]\nid = \"{command}\"");
+            assert!(manifest.contains(&entry), "plugin.toml does not declare the command {command}");
+        }
+        for command in ["send-task", "snooze-task", "open", "snooze-all"] {
+            assert!(
+                manifest.contains(&format!("\"{command}\"")),
+                "the reminder uses {command}, and the manifest must declare it"
+            );
+        }
+        assert!(manifest.contains("command = \"open\""), "the status bar item runs the open command");
+        for path in ["web/index.html", "web/detail.html", "icons/plugin.svg", "icons/plugin-dark.svg", "icons/board.svg"] {
+            assert!(std::path::Path::new(path).exists(), "{path} is part of the package");
+        }
+        assert!(manifest.contains("engines.openidea = \"^1.18\""));
+        assert!(manifest.contains("wasm = \"dist/plugin.wasm\""));
+        assert!(manifest.contains("activation = [\"on-view:board\", \"on-startup-finished\", \"on-schedule:60\"]"));
+        assert!(manifest.contains("secondary = true"), "the board docks to the bottom-right of the right side");
+        assert!(manifest.contains("menu = \"mainToolbar\""), "the board has a main-toolbar button");
+        assert!(manifest.contains("icon = \"icons/board.svg\""), "the command shows an icon in the toolbar");
+        assert!(manifest.contains("[[contributes.dialogs]]"), "the detail form is a dialog");
+        assert!(manifest.contains("web = \"web/detail.html\""), "the dialog's page is declared");
+        assert!(manifest.contains("required = [\"storage\", \"project.read\", \"project.write\"]"));
+        // The GitHub pull declares exactly the grants it uses: the token store,
+        // the network host and the remotes read that fills the project's default.
+        for capability in ["ide.commands", "secrets", "vcs.read", "net:api.github.com"] {
+            let declared = manifest.contains(&format!("\"{capability}\""));
+            assert!(declared, "plugin.toml does not declare {capability}");
+            assert!(manifest.contains("optional = ["), "{capability} is an optional grant");
+        }
+        assert!(manifest.contains("schema = \"settings.json\""), "the sync settings are declared");
+        assert!(std::path::Path::new("settings.json").exists(), "settings.json is part of the package");
+    }
+}
+
+
+

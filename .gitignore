@@ -1,0 +1,8 @@
+/target/
+/build-target/
+/dist/
+*.oiplugin
+.idea/
+.vs/
+.DS_Store
+Thumbs.db

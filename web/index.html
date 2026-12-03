@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Task Board</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script src="./markdown.js" defer></script>
+    <script src="./app.js" defer></script>
+  </head>
+  <body>
+    <div class="loading" id="loading">
+      <span class="loading__text" id="loading-text">Task Board</span>
+    </div>
+
+    <div class="board" id="board" hidden>
+      <header class="toolbar">
+        <button type="button" class="button button--primary" id="new"></button>
+        <label class="search">
+          <span class="search__icon" id="search-icon" aria-hidden="true"></span>
+          <input type="search" id="filter" autocomplete="off" spellcheck="false" enterkeyhint="search" />
+        </label>
+        <div class="toolbar__end">
+          <span class="counts" id="counts"></span>
+          <button type="button" class="icon-button" id="sync" data-icon="sync" hidden></button>
+          <button type="button" class="icon-button" id="clear" data-icon="check"></button>
+          <button type="button" class="icon-button" id="refresh" data-icon="refresh"></button>
+        </div>
+      </header>
+
+      <main class="board__body" id="columns"></main>
+
+      <div class="drop-line" id="drop-line" hidden></div>
+
+      <div class="empty" id="empty" hidden>
+        <h1 class="empty__title" id="empty-title"></h1>
+        <p class="empty__body" id="empty-body"></p>
+        <button type="button" class="button button--primary" id="empty-action"></button>
+      </div>
+
+      <div class="card-menu" id="card-menu" role="menu" aria-label="Task actions" hidden>
+        <button type="button" class="card-menu__item" id="card-menu-details" role="menuitem">
+          <span class="card-menu__icon" data-icon="eye" aria-hidden="true"></span>
+          <span class="card-menu__text" id="card-menu-details-text"></span>
+        </button>
+        <button type="button" class="card-menu__item" id="card-menu-edit" role="menuitem">
+          <span class="card-menu__icon" data-icon="pencil" aria-hidden="true"></span>
+          <span class="card-menu__text" id="card-menu-edit-text"></span>
+        </button>
+        <button type="button" class="card-menu__item" id="card-menu-send" role="menuitem">
+          <span class="card-menu__icon" data-icon="send" aria-hidden="true"></span>
+          <span class="card-menu__text" id="card-menu-send-text"></span>
+        </button>
+        <div class="card-menu__sep" aria-hidden="true"></div>
+        <button type="button" class="card-menu__item card-menu__item--danger" id="card-menu-delete" role="menuitem">
+          <span class="card-menu__icon" data-icon="trash" aria-hidden="true"></span>
+          <span class="card-menu__text" id="card-menu-delete-text"></span>
+        </button>
+      </div>
+
+      <div class="confirm" id="confirm" hidden>
+        <div
+          class="confirm__panel"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="confirm-title"
+          aria-describedby="confirm-body"
+        >
+          <h2 class="confirm__title" id="confirm-title"></h2>
+          <p class="confirm__body" id="confirm-body"></p>
+          <div class="confirm__actions">
+            <button type="button" class="button" id="confirm-cancel"></button>
+            <button type="button" class="button button--danger" id="confirm-delete"></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+    </div>
+  </body>
+</html>

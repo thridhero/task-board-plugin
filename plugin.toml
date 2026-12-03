@@ -1,0 +1,101 @@
+id = "open-task"
+name = "Task Board"
+version = "0.2.3"
+description = "A local task board: title, details and status per card, a scheduled execution time, one-click hand-off to the coding agent, and a button that pulls GitHub Projects v2 issues into its columns."
+authors = ["open-task contributors"]
+license = "MIT"
+change-notes = "0.2.3 — column order is now yours and it persists: drop a card between two others (within a column or across columns) and that place is saved in .openidea/open-task/board.json, with an insertion line showing where it will land; dragging lifts the card with a shadow and tilt, highlights the whole target column with a dashed frame, and settles it into place. Older boards get their existing order once, so nothing jumps."
+categories = ["tools", "ai"]
+icon = "icons/plugin.svg"
+icon-dark = "icons/plugin-dark.svg"
+engines.openidea = "^1.18"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:board", "on-startup-finished", "on-schedule:60"]
+
+[capabilities]
+# The board lives in the project (`<root>/.openidea/open-task/board.json`), so
+# it survives a plugin uninstall: `project.write` is high-risk and required.
+# `storage` keeps the board of a window without a project and the legacy board
+# the first project imports.
+required = ["storage", "project.read", "project.write"]
+# All optional: without them the board is a plain local board and the GitHub
+# button offers to connect instead of failing.
+optional = ["ide.commands", "secrets", "vcs.read", "net:api.github.com"]
+
+# Settings › Plugins › Task Board: the project a pull reads and the repositories
+# it takes. The token is a secret, asked for through a dialog, never a setting.
+[contributes.settings]
+schema = "settings.json"
+
+[[contributes.views]]
+id = "board"
+title = "Task Board"
+icon = "icons/board.svg"
+location = "right"
+# The bottom section of the right dock: the board sits in the bottom-right corner
+# until the user drags it elsewhere (their own position wins from then on).
+secondary = true
+web = "web/index.html"
+
+# The detail form opens in the IDE's own modal dialog (API 1.18): its title bar,
+# Escape and resize grip, with the page below.
+[[contributes.dialogs]]
+id = "detail"
+title = "Task Details"
+web = "web/detail.html"
+width = 720
+height = 620
+
+[[contributes.commands]]
+id = "open"
+title = "Task Board: Open"
+category = "Task Board"
+icon = "icons/board.svg"
+
+[[contributes.commands]]
+id = "new-task"
+title = "Task Board: New Task"
+category = "Task Board"
+
+[[contributes.commands]]
+id = "send-task"
+title = "Task Board: Send to Agent"
+category = "Task Board"
+
+[[contributes.commands]]
+id = "snooze-task"
+title = "Task Board: Snooze 10 Minutes"
+category = "Task Board"
+
+[[contributes.commands]]
+id = "snooze-all"
+title = "Task Board: Snooze All Due"
+category = "Task Board"
+
+[[contributes.commands]]
+id = "sync-now"
+title = "Task Board: Pull GitHub Issues"
+category = "Task Board"
+
+[[contributes.commands]]
+id = "connect-github"
+title = "Task Board: Connect GitHub"
+category = "Task Board"
+
+[[contributes.commands]]
+id = "disconnect-github"
+title = "Task Board: Disconnect GitHub"
+category = "Task Board"
+
+[[contributes.statusBar]]
+id = "due"
+text = "Task Board"
+tooltip = "Tasks due now"
+command = "open"
+align = "right"
+priority = 1
+
+# A button in the main toolbar, so the board is one click away without Find Action.
+[[contributes.menus]]
+menu = "mainToolbar"
+command = "open"

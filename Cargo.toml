@@ -1,0 +1,25 @@
+[package]
+name = "openidea-plugin-open-task"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# A plugin is a project of its own: not part of the IDE workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The SDK of the OpenIDEA release this plugin targets (plugin API 1.18).
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.55" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

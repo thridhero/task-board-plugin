@@ -1,0 +1,16 @@
+{
+  "properties": {
+    "sync.project": {
+      "type": "string",
+      "title": "GitHub project",
+      "description": "The Projects v2 board to pull issues from: its URL (https://github.com/orgs/ACME/projects/12) or owner/number (ACME/12). Leave empty to pull from nothing until it is set.",
+      "default": ""
+    },
+    "sync.repos": {
+      "type": "string",
+      "title": "Repositories",
+      "description": "Comma separated owner/repo entries a pull takes (ACME/api, ACME/web). Empty takes every repository on the project.",
+      "default": ""
+    }
+  }
+}

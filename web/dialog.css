@@ -1,0 +1,111 @@
+/*
+ * The plugin's dialog page (API 1.18) — the window itself comes from the IDE:
+ * its title bar, Escape and the resize grip. This file only lays the form out
+ * inside it, sharing `style.css` for the controls, the fields and the rendered
+ * Markdown.
+ */
+
+body.dialog-page {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--surface);
+}
+
+.detail__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 16px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.detail__foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.detail__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.detail__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font: 400 11px / 1.5 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Where the card came from: a reference, not prose, so it sits in the mono face
+   next to the timestamps and can be opened in the browser. */
+.detail__source {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: -8px;
+  font: 400 11px / 1.5 var(--mono);
+}
+
+.detail__source-text {
+  color: var(--text-muted);
+}
+
+/* A conflict is not an error: it is a question with two buttons. */
+.conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-control);
+}
+
+.conflict__text {
+  margin: 0;
+  color: var(--warning);
+  font-size: 12px;
+}
+
+.conflict__actions {
+  display: flex;
+  gap: 8px;
+}
+
+.detail__auto {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* Roomier than in the tool window: the dialog is 720 × 620 by default. */
+.detail .control--area {
+  min-height: 160px;
+}
+
+.detail .md {
+  min-height: 200px;
+  max-height: 420px;
+}
+
+.detail .toasts {
+  left: 16px;
+  right: 16px;
+  bottom: 64px;
+}
