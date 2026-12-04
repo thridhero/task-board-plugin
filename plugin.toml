@@ -1,10 +1,13 @@
-id = "open-task"
+# The community registry files plugins under their publisher's prefix:
+# publisher `thridhero` may only sign plugins named `thridhero.*`.
+id = "thridhero.open-task"
 name = "Task Board"
 version = "0.2.9"
 description = "A local task board: title, details and status per card, a scheduled execution time, one-click hand-off to the coding agent, and a button that pulls a GitHub Projects v2 board or the repository's issues into its columns. The pull follows the project the board lives in — a Projects v2 board is narrowed to it — and when that project has attached folders a filterable menu (the check-mark button beside the cloud reopens it) asks once which checkout to follow and remembers the pick per board."
 authors = ["open-task contributors"]
 license = "MIT"
-change-notes = "0.2.9 — the cloud button follows the project the board lives in, not whatever project or repository the settings happened to name: the board's own GitHub checkout is the source, a repository list in Settings only applies when that folder is not a GitHub checkout, and a Projects v2 board holding items from several repositories is narrowed to the open project. With folders attached to the project (Attach Project), the button offers the list instead of guessing, marks the current project, and the menu now has a filter box; the pick is remembered per board and the check-mark button beside the cloud reopens it. The GitHub token stays a declared secret in the system credential store."
+homepage = "https://github.com/thridhero/task-board-plugin"
+change-notes = "0.2.9 — first community marketplace release, listed as thridhero.open-task (boards stay at .openidea/open-task/board.json). The cloud button follows the project the board lives in, not whatever project or repository the settings happened to name: the board's own GitHub checkout is the source, a repository list in Settings only applies when that folder is not a GitHub checkout, and a Projects v2 board holding items from several repositories is narrowed to the open project. With folders attached to the project (Attach Project), the button offers the list instead of guessing, marks the current project, and the menu now has a filter box; the pick is remembered per board and the check-mark button beside the cloud reopens it. The GitHub token stays a declared secret in the system credential store."
 categories = ["tools", "ai"]
 icon = "icons/plugin.svg"
 icon-dark = "icons/plugin-dark.svg"

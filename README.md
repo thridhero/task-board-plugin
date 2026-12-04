@@ -127,21 +127,22 @@ The board is a **bottom tool window**, usually only about 380px tall, where a fo
 
 ## Installation
 
-Pick one of three ways:
+Pick one of these:
 
-1. **Link the development directory (recommended while developing)**
+1. **From the plugin marketplace (once the community registry lists this release)**: open **Settings › Plugins › Marketplace**, search for **Task Board** and install it. Updates arrive the same way.
+2. **Link the development directory (recommended while developing)**
    ```powershell
    scripts\build.ps1
    scripts\link.ps1
    ```
    Then click **Reload** under **Settings › Plugins** in the IDE. Afterwards, run `scripts\build.ps1` and Reload again after each change.
    `scripts\link.ps1 -Remove` removes the link.
-2. **Install from disk**: **Settings › Plugins › gear menu › Install Plugin from Disk…**, then pick this folder (it needs an existing `dist/plugin.wasm`).
-3. **Plugin package**:
+3. **Install from disk**: **Settings › Plugins › gear menu › Install Plugin from Disk…**, then pick this folder (it needs an existing `dist/plugin.wasm`).
+4. **Plugin package**:
    ```powershell
    scripts\pack.ps1
    ```
-   This produces `dist/open-task-<version>.oiplugin` (unsigned; the IDE warns on install). For the signed release flow see "Packaging and signing" in the OpenIDEA docs. **Updating**: after changing code, bump `version` in `plugin.toml`, then `pack` and reinstall (reinstalling the same version may be refused).
+   This produces `dist/thridhero.open-task-<version>.oiplugin` (unsigned; the IDE warns on install). A signed package for the marketplace comes from `openidea-plugin pack` (see [Publishing](#publishing)). **Updating**: after changing code, bump `version` in `plugin.toml`, then `pack` and reinstall (reinstalling the same version may be refused).
 
 ## Build and test
 
@@ -153,6 +154,20 @@ scripts\build.ps1 -SkipTest
 - Toolchain: `cargo +1.96.0`. The default `stable` on this machine is 1.81, which has neither `wasm32-wasip2` nor `edition 2024`.
 - Dependencies: the SDK comes from OpenIDEA tag `v0.1.55` (plugin API 1.18, matching the local OpenIDEA 0.1.56). The first build needs cargo to reach that repository; afterwards the local cache is used (the script defaults to `--offline`). Without a cache or without network, pass `-SdkPath <sdk dir>`: the script copies the package into a temporary directory and builds against the local SDK, without modifying the repository's `Cargo.toml`.
 - Tests: `cargo +1.96.0 test` (125 cases, including MockHost behavior tests: opening/switching the dialog, view/edit/send/delete from the card menu, no data bleeding after close, Markdown links only allowing http(s), screenshots landing in the private directory and read back in the preview, non-images/oversized/over-quota rejected, text sent to the Agent turned into file paths; on the GitHub side `MockHost::on_fetch` stubs out the whole GraphQL layer: pagination, idempotency, local changes not overwritten, asking again after "Keep mine", tombstones, items moved out of the project, 401/403/429/404, more than 1000 items rejected, settings taking effect on the next click, repository-issue pulls (state/label columns, multi-repo `sync.repos`, a picked repository replacing the settings list, a repository URL pasted into the project field, closed issues not detached, cap, missing repository) and Projects v2 pulls; it also checks that every `ui.*` key used by the two pages has a translation in the Chinese catalog, that the catalog has no unused `ui.*` keys, and that the manifest declares every command, capability and setting the code references). On the page side there is `node dev\markdown-test.mjs` (38 rendering/escaping/screenshot-reference checks) and `scripts\interact.ps1` (full interaction runs for both pages in a real browser, including the context menu, simulated paste and conflict handling).
+
+## Publishing
+
+The community marketplace lists plugins through the [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) registry: a package signed with the publisher's key, attached to a GitHub release, plus a pull request that pins its URL and SHA-256. The publisher is `thridhero`, so the plugin id is `thridhero.open-task` (the publisher owns that prefix).
+
+```powershell
+# every release, from the repository root (the key was created once, outside the repository):
+scripts\build.ps1
+openidea-plugin pack . --key <path to>\thridhero.key --publisher thridhero
+openidea-plugin check dist\thridhero.open-task-0.2.9.oiplugin
+shasum -a 256 dist\thridhero.open-task-0.2.9.oiplugin
+```
+
+Attach the package to a release tagged after its version (`v0.2.9`), then add a `[[versions]]` table with the package URL and SHA-256 to `plugins/thridhero.open-task.toml` in the registry. `publishers/thridhero.toml` already lists this key. Publisher keys and `.oiplugin` packages never enter the repository.
 
 ## Pages and dev scripts
 

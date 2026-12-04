@@ -127,21 +127,22 @@
 
 ## 安装
 
-三种方式任选：
+四种方式任选：
 
-1. **链接开发目录（推荐给开发）**
+1. **从插件市场安装**（社区登记仓库收录该版本后）：打开 **设置 › 插件 › 市场**，搜索 **Task Board** 安装，后续更新也走这里。
+2. **链接开发目录（推荐给开发）**
    ```powershell
    scripts\build.ps1
    scripts\link.ps1
    ```
    然后在 IDE 里 **设置 › 插件** 点 **Reload**。之后每次改完 `scripts\build.ps1` 再 Reload 即可。
    `scripts\link.ps1 -Remove` 取消链接。
-2. **从磁盘安装**：**设置 › 插件 › 齿轮菜单 › 从磁盘安装插件…**，选择本文件夹（需要已存在 `dist/plugin.wasm`）。
-3. **插件包**：
+3. **从磁盘安装**：**设置 › 插件 › 齿轮菜单 › 从磁盘安装插件…**，选择本文件夹（需要已存在 `dist/plugin.wasm`）。
+4. **插件包**：
    ```powershell
    scripts\pack.ps1
    ```
-   产出 `dist/open-task-<version>.oiplugin`（未签名，安装时 IDE 会提示）。签名发布的流程见 OpenIDEA 文档的「打包与签名」。**更新**：改完代码把 `plugin.toml` 的 `version` 递增，再 `pack` 并重新安装即可（同一版本号重复安装可能被拒）。
+   产出 `dist/thridhero.open-task-<version>.oiplugin`（未签名，安装时 IDE 会提示）。市场用的签名包由 `openidea-plugin pack` 生成（见[发布](#发布)）。**更新**：改完代码把 `plugin.toml` 的 `version` 递增，再 `pack` 并重新安装即可（同一版本号重复安装可能被拒）。
 
 ## 构建与测试
 
@@ -153,6 +154,20 @@ scripts\build.ps1 -SkipTest
 - 工具链：`cargo +1.96.0`。本机默认 `stable` 是 1.81，既没有 `wasm32-wasip2` 也没有 `edition 2024`。
 - 依赖：SDK 来自 OpenIDEA 的 tag `v0.1.55`（插件 API 1.18，与本机 OpenIDEA 0.1.56 匹配）。首次构建需要 cargo 能拿到该仓库；之后走本地缓存（脚本默认 `--offline`）。没有缓存或没有网络时，用 `-SdkPath <sdk 目录>`，脚本会把包复制到临时目录、改用本地 SDK 构建，不修改仓库里的 `Cargo.toml`。
 - 测试：`cargo +1.96.0 test`（125 个用例，含 MockHost 行为测试：对话框的打开/切换、卡片菜单的查看/编辑/发送/删除、关闭后不再串数据、Markdown 链接只放行 http(s)、截图落到私有目录并在预览里回读、非图片/超限/超额被拒、发给 Agent 的文本换成文件路径；GitHub 一侧用 `MockHost::on_fetch` 桩掉整个 GraphQL 层：分页、幂等、本地改动不被覆盖、「保留我的」之后的再询问、墓碑、移出项目、401/403/429/404、超过 1000 项被拒、设置后点按钮即生效、仓库 issue 拉取（状态/标签映射、多仓库 `sync.repos`、选中的仓库替换设置列表、项目设置里误填仓库链接、关闭的 issue 不算 detached、上限、没有仓库）与 Projects v2 拉取；也会检查两个页面用到的每个 `ui.*` 键在中文目录里都有译文、且目录里没有没人用的 `ui.*` 键，以及清单声明了代码引用到的每个命令、能力与设置）。页面侧另有 `node dev\markdown-test.mjs`（38 项渲染/转义/截图引用检查）与 `scripts\interact.ps1`（真实浏览器里跑两个页面的完整交互，含右键菜单、模拟粘贴与冲突处理）。
+
+## 发布
+
+社区市场通过 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) 登记：用发布者私钥签名的包挂在 GitHub Release 上，再由一个 PR 固定它的下载地址与 SHA-256。发布者是 `thridhero`，因此插件 id 为 `thridhero.open-task`（插件 id 必须带发布者前缀）。
+
+```powershell
+# 每次发布，在仓库根目录执行（私钥只在仓库之外创建过一次）：
+scripts\build.ps1
+openidea-plugin pack . --key <thridhero.key 的路径> --publisher thridhero
+openidea-plugin check dist\thridhero.open-task-0.2.9.oiplugin
+shasum -a 256 dist\thridhero.open-task-0.2.9.oiplugin
+```
+
+把包挂到与版本对应的 Release（`v0.2.9`），再往登记仓库的 `plugins/thridhero.open-task.toml` 增加一条 `[[versions]]`，写上包的下载地址与 SHA-256。`publishers/thridhero.toml` 里已经登记了这把公钥。私钥和 `.oiplugin` 包都不要提交进仓库。
 
 ## 页面与 Dev 脚本
 
