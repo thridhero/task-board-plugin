@@ -3,13 +3,13 @@
     "sync.project": {
       "type": "string",
       "title": "Projects v2 board (optional)",
-      "description": "A Projects v2 board to pull instead of repository issues: its URL (https://github.com/orgs/ACME/projects/12) or owner/number (ACME/12). A repository URL (https://github.com/ACME/repo) or owner/repo also works and pulls that repository's issues. Leave empty to pull the issues of the open GitHub repository (or of the repositories listed below).",
+      "description": "A Projects v2 board to pull instead of repository issues: its URL (https://github.com/orgs/ACME/projects/12) or owner/number (ACME/12). A repository URL (https://github.com/ACME/repo) or owner/repo also works and pulls that repository's issues. Leave empty to pull the issues of the project this board lives in; a board that holds items from several repositories is narrowed to that project, or to the repository picked in the toolbar's menu.",
       "default": ""
     },
     "sync.repos": {
       "type": "string",
       "title": "Repositories",
-      "description": "Comma separated owner/repo entries or repository URLs (https://github.com/ACME/repo). With a Projects v2 board they limit the items pulled; without one they are the repositories whose issues are pulled. Empty uses the open project's GitHub remote. The repository chosen from the toolbar's menu is remembered per board and overrides this list.",
+      "description": "Comma separated owner/repo entries or repository URLs (https://github.com/ACME/repo), used only when the project the board lives in has no GitHub checkout of its own. With a Projects v2 board they limit the items pulled. A repository picked from the toolbar's menu is remembered per board and overrides this list.",
       "default": ""
     }
   }

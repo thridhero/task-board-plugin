@@ -176,10 +176,6 @@
   seed("删掉旧的 feature flag 开关", "灰度已全量，移除开关和死代码。", "done", null, now - 26 * HOUR);
   seed("看板卡片支持拖拽改状态", "在列之间拖动卡片，松手后写库。", "todo", now + 3 * HOUR);
 
-  if (params.get("empty") === "1") {
-    tasks.length = 0;
-  }
-
   // A sample screenshot (300x150 dialog on a dark background) so the preview
   // can show a pasted image without a clipboard.
   const SHOT_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAASwAAACWCAIAAADrOSKFAAACY0lEQVR42u3dL07DYBjA4XeEEE4ComkyboAiTCI4AgIU4EAgEOAABYIjIJAjKG6AWCbYARaOQBAER5a038efbKFZn8etXRDf+OVt+rHSKcpuAP9nwRKACEGEgAhBhIAIQYSACEGEgAhBhIAIQYSACEGEgAhBhMBsLU7rB/UfHq0mbdPb3DAJweUoIEIQISBCECEgQohW7xP+NPrz48mXH0dn+fcvPe9Pvnxfu8q///rlYvLl3uqhzxiTMFlg7ZFMgbVHMgXWHoH2RpjqLXU81VvqeKo3HSLC7yde9Wx+4lXP5kvTISIERAgiBEQILY4wvx9YPZvfD6yeze8H2i1EhLkOU8dTHaaOp0pTICLM9ZafkNXe8hOy2psCab5OUXbD4y0gPN4CXI4CIgQRAiKE8KXevxmPX8tixYLSHoPhyCQEl6OACEGEgAhBhIAIQYSACEGEgAhBhEA0+b8yfdnZPbD603J7c2kRTEJAhCBCQIQgQkCEELYowl11MAlBhIAIQYSACEGEgAhBhEA0brP+7r5v9ZmF7a2eSQiIEEQIiBBECIgQwhZFzMt9ZDAJQYSACEGEgAhBhIAIQYRA+D4h4Vt/JiEgQhAhIEIQISBCCFsU4Q41mIQgQkCEIEJAhCBCQIQgQkCEIEJAhCBCIBr4B9zrJ2/zt5pPp8t+pTAJQYSACEGEgAhBhIAIQYSACEGEgAhBhIAIQYSACEGEgAhBhEA04fEWngQBJiGIEBAhiBDCjZmpGQxHFhR+q1OUXasALkdBhIAIQYSACEGEgAhBhIAIQYSACEGEgAhBhIAIQYTADH0CBQRg+SeO1oMAAAAASUVORK5CYII=";
@@ -196,8 +192,9 @@
     project: "Acme Roadmap",
     repo: "acme/api",
     sources: [
-      { repo: "acme/api", label: "api" },
-      { repo: "acme/web", label: "web" }
+      { repo: "acme/api", label: "api", current: true, checkout: true },
+      { repo: "acme/web", label: "web", current: false, checkout: true },
+      { repo: "acme/docs", label: "docs", current: false, checkout: true }
     ],
     login: "octocat"
   };
@@ -214,6 +211,12 @@
     conflict: true,
     conflictSnapshot: { title: "补齐插件市场的中文文案", details: "", status: "done" }
   };
+
+  /* `?empty=1` paints the empty state, after the sample card above: truncating
+   * first would make that `tasks[0]` write throw and leave the page unrendered. */
+  if (params.get("empty") === "1") {
+    tasks.length = 0;
+  }
 
   const listeners = [];
 

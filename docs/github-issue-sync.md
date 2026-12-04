@@ -1,6 +1,6 @@
 # GitHub Issue → Task Board 同步（已实现）
 
-状态：已实现（v0.2.8 起支持按看板选择同步哪个项目/仓库；v0.2.7 支持仓库 issue 与 Projects v2 两种来源；v0.2.5 令牌进设置页）
+状态：已实现（v0.2.9 起默认跟随**看板所在的当前项目**，只有附加了多个目录时才让用户选；v0.2.8 支持按看板选择同步哪个项目/仓库；v0.2.7 支持仓库 issue 与 Projects v2 两种来源；v0.2.5 令牌进设置页）
 交互：工具栏上一个**云朵按钮**，点一次拉一次；旁边的小勾选按钮打开仓库菜单。另有 `Task Board: Pull GitHub Issues` 命令。
 列来源：仓库 issue 的 `state` / 标签，或 Projects v2 的 `Status` 单选项。
 
@@ -29,16 +29,22 @@
 
 ```
 board 页面 → {op: "sync-now"} 或菜单选择后的 {op: "sync-now", repo: "owner/repo"}
-  候选仓库 = 当前项目 origin + 其他打开/附加项目的 origin + sync.repos + 已选仓库
-  看板没有已选仓库、也没有配置来源，且候选 > 1
-        → 插件发 sync-choose(sources)，页面弹出菜单；选择后带 repo 再发一次
-        → 候选恰好 1 个时自动选中并直接拉取
-  已选仓库写进 board.sync.config.repo（按看板记住，优先于 sync.repos）
+  候选仓库 = 看板所在项目的 checkout + 它附加的目录（.openidea/workspace.json）
+             + sync.repos / sync.project 里显式写的仓库 + 已选仓库
+  看板已选仓库（board.sync.config.repo）？有 → 直接拉它，不再问
+  sync.project 是 Projects v2 → 拉看板，过滤器 = 已选仓库 或 当前项目 origin
+  sync.project 是仓库/仓库链接   → 拉那个仓库
+  否则（仓库 issue 模式）：
+        候选里的 checkout > 1
+              → 插件发 sync-choose(sources)，页面弹出菜单（带过滤框和「当前项目」标记）
+              → 选择后带 repo 再发一次，写进 board.sync.config.repo
+        恰好 1 个 checkout → 自动选中并直接拉取
+        一个 checkout 都没有 → 用 sync.repos（再没有 → NotConnected 提示去设置）
   github::run(board, now, repo_hint)
     1. 令牌在吗？（host::secret_is_set）      否 → 提示去 设置 › 插件 › 任务看板 › 密钥，不发请求
     2. project 设置为空？
          是 → run_repository_issues：
-                repos = 已选仓库 或 sync.repos 或 origin（都没有 → NotConnected）
+                repos = 已选仓库 或 当前项目 origin（checkout 优先；sync.repos 只在没有 checkout 时用）
                 每个 repo：REPO_ISSUES_QUERY(after, OPEN+CLOSED)
                 → parse_repository_issue → apply_issue
          否 → run_project：
@@ -46,15 +52,20 @@ board 页面 → {op: "sync-now"} 或菜单选择后的 {op: "sync-now", repo: "
                 失败时若是 GitHub 仓库 URL / owner/repo → 按该仓库拉 issue，
                 否则 → Config
                 project_id 缓存命中？没有就 PROJECT_QUERY 解析一次并缓存
+                过滤器 = 已选仓库，否则 sync.repos（同 owner 的 origin 作为兜底）
                 ITEMS_QUERY(after) → parse_item → apply_issue
     3. 每页 save；读满 10 页 → truncated
     4. detach_missing：没见到的卡片标 detached（只对完整读完的来源）
     5. last_success_at = now，last_error = None
 ```
 
-页面在过程中收到 `sync-start` / `sync-progress(page)` / `sync-done(计数)` 或 `sync-failed(原因)`；按钮同时显示「拉取中 · 第 N 页」。`init` / `state` 里带 `sync.repo` 与 `sync.sources`，页面据此决定是否显示勾选按钮、菜单里哪一项打勾。
+页面在过程中收到 `sync-start` / `sync-progress(page)` / `sync-done(计数)` 或 `sync-failed(原因)`；按钮同时显示「拉取中 · 第 N 页」。`init` / `state` 里带 `sync.repo` 与 `sync.sources`（每项有 `repo`、`label`、`current`、`checkout`），页面据此决定是否显示勾选按钮、菜单里哪一项打勾、哪一项标「当前项目」。
 
-附加项目（Attach Project）不会成为独立的 `Project`：插件从主项目的 `.openidea/workspace.json` 读出成员目录，再读各成员 `.git/config`（worktree 会顺着 `gitdir:` 再读一次）得到 `owner/repo`；读不到时菜单仍可手填。
+附加项目（Attach Project）不会成为独立的 `Project`：附加目录写在主项目的 `.openidea/workspace.json` 里（主目录永远在第一个），插件按这张清单逐个找 `owner/repo`——该目录如果正好也是一个打开的项目，就用 IDE 的 `vcs_remotes()`，否则读它的 `.git/config`（worktree 会顺着 `gitdir:` 再读一次）。读不到时菜单仍可手填。
+
+**不再把「其他窗口打开的项目」当作候选**：看板属于它所在的项目，别的窗口开的是别的项目，把它们的 issue 拉进这个看板正是这次要修的问题。只有没有项目的窗口（全局看板）才把每个打开的项目当作候选。
+
+**首次点击的目标是当前项目，不是设置里的仓库列表**：`sync.repos` 曾经被当成默认来源，于是给 A 项目填的列表会把别人的 issue 拉进 B 的看板。现在只要当前项目有 GitHub checkout 就只跟随它；`sync.repos` 只服务于「当前目录本身不是 GitHub 仓库」的情况（并仍在 Projects v2 模式下充当过滤器）。
 
 ## 3. 合并规则（幂等）
 
@@ -108,8 +119,10 @@ board 页面 → {op: "sync-now"} 或菜单选择后的 {op: "sync-now", repo: "
 | `sync.project` 是 GitHub 仓库 URL / `owner/repo`（不是项目） | 当作仓库 issue 来源，不再报 `Config` |
 | `sync.repos` / `sync.project` 里是 `https://github.com/o/r`、issue URL 或 `.git` | 解析成 `owner/repo` 后使用 |
 | `sync.project` 为空、没有 `sync.repos`、origin 也不是 GitHub | `Failure::NotConnected`，提示去设置 |
+| `sync.project` 为空、项目有 GitHub checkout | 只拉该 checkout 的 issue；`sync.repos` 不参与 |
 | 选了仓库（`sync.config.repo`） | 只拉该仓库，不再叠加 `sync.repos` 的其他条目 |
-| 多个候选仓库、还没选过 | 返回 `sync-choose`，页面弹出菜单，不直接拉取 |
+| 附加了多个目录（多个 checkout）、还没选过 | 返回 `sync-choose`，页面弹出菜单，不直接拉取 |
+| 只有一个 checkout、还没选过 | 自动选中它（写进 `config.repo`）并直接拉取 |
 | 非 `github.com` remote | 不当作来源，按未配置处理 |
 | GraphQL 的 scope 错误 | `Failure::Auth`，提示换令牌 |
 | 某个仓库读满 10 页 | 该仓库不参与 `detach_missing`，避免把没读到的卡片误标 detached |
@@ -164,7 +177,7 @@ description = "…"
 
 ## 8. 测试
 
-`cargo test` 120 个用例。GitHub 侧全部离线（`MockHost::on_fetch`）：
+`cargo test` 131 个用例。GitHub 侧全部离线（`MockHost::on_fetch`）：
 
 - 项目 URL / `owner/number` 解析；仓库 URL / issue URL / `owner/repo` 解析（项目 URL 与 GitLab/GHE 不认）
 - 时间戳 `2024-01-01T12:00:00.123Z` / `+01:00` → UTC ms
@@ -178,6 +191,7 @@ description = "…"
 - 项目解析一次并缓存标题
 - 401 / 403 限流 / 404 / 未连接 / 无项目 / 超过 1000 项
 - 仓库 issue 模式：单仓库、多仓库 `sync.repos`、没有仓库提示、超过上限拒绝、GraphQL scope 错误 → Auth
+- 来源选择：设置里的仓库列表**不覆盖**当前项目的 checkout；附加了多个目录时只发 `sync-choose` 不拉取，选中后只拉选中的那个；菜单候选是「当前项目 + 附加目录」，别的窗口打开的项目不在其中；设置里的仓库（不是 checkout）只在没有 checkout 时作为来源
 - 令牌：设置里没有 → 提示去设置页且不发请求；Connect 校验别名；401 后令牌仍保留（不自动删）
 - 页面层：按钮拉取、连接、失败、冲突和解、中文提示、设置后点按钮即生效
 
@@ -187,5 +201,5 @@ description = "…"
 
 - 回写（本地拖列 → Projects v2 字段；仓库 issue 的 state/labels 回写）
 - GHE：`net:setting:github.host`
-- 自动轮询、多项目、label 过滤、`execute_at` ↔ 项目 Date 字段
+- 自动轮询、按 label 过滤、一次拉取多个项目（菜单一次只选一个，选中的那个按看板记住）、`execute_at` ↔ 项目 Date 字段
 - 项目里混有 PR 时只在客户端过滤（GraphQL 不支持按类型过滤 item）

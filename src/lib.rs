@@ -601,8 +601,9 @@ impl TaskBoard {
         }
     }
 
-    /// The repositories the sync menu can offer for this board. A Projects v2
-    /// board is configured explicitly, so it has no repository choice.
+    /// The repositories the sync menu can offer for this board: the project it
+    /// lives in and the folders attached to it. A Projects v2 board is configured
+    /// explicitly, so it has no repository choice.
     fn sync_sources(&self) -> Vec<github::SyncSource> {
         if github::parse_project(self.board.sync.config.project.trim()).is_some() {
             return Vec::new();
@@ -615,10 +616,12 @@ impl TaskBoard {
         project_repo(self.project.as_ref())
     }
 
-    /// The GitHub button: pick a source for this board when the workspace has
-    /// several, then pull. `picked` is the `owner/repo` (or repository URL) the
-    /// page's sync-source menu sent; it is remembered on the board, so the next
-    /// click does not ask again and never falls back to another project.
+    /// The GitHub button: pull the issues of the project the board lives in.
+    /// When folders are attached to it (or it has no GitHub remote of its own
+    /// but the attached ones do), the page offers them and the user picks.
+    /// `picked` is the `owner/repo` (or repository URL) the page's sync-source
+    /// menu sent; it is remembered on the board, so the next click does not ask
+    /// again and never falls back to another project.
     fn sync_now(&mut self, tag: &str, picked: Option<String>) -> dispatch::Feedback {
         if let Some(raw) = picked.as_deref() {
             let Some(repo) = github::parse_repo_input(raw) else {
@@ -636,25 +639,42 @@ impl TaskBoard {
             return dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.needToken"));
         }
 
-        let hint = self.repo_hint();
-        let configured = self.board.sync.config.project.trim();
-        let settings_source = !configured.is_empty() || !self.board.sync.config.repo_filter.trim().is_empty();
+        // A Projects v2 board is configured explicitly and is what it is: pull
+        // it, narrowed to the open project (or to the repository picked earlier).
+        let configured = self.board.sync.config.project.trim().to_owned();
         let chosen = self.board.sync.config.repo.trim().to_owned();
-        if chosen.is_empty() && !settings_source {
-            let sources = self.sync_sources();
-            if sources.len() > 1 {
-                let _ = host::post_view_message(VIEW, &protocol::sync_choose(&sources, &self.scope));
-                return dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.choose"));
-            }
-            if let Some(source) = sources.first() {
-                self.board.sync.config.repo = source.repo.clone();
-                let _ = store::save(self.project.as_ref(), &self.board);
-                self.post_state();
-                return self.run_sync(now_ms(), tag, &source.repo);
-            }
+        if github::parse_project(&configured).is_some() {
+            let filter = if chosen.is_empty() { self.repo_hint() } else { chosen };
+            return self.run_sync(now_ms(), tag, &filter);
         }
-        let default = if chosen.is_empty() { hint } else { chosen };
-        self.run_sync(now_ms(), tag, &default)
+        // A repository already picked for this board: follow it without asking.
+        if !chosen.is_empty() {
+            return self.run_sync(now_ms(), tag, &chosen);
+        }
+        // A repository URL in the project field names its own source.
+        if let Some(repo) = github::parse_repo_input(&configured) {
+            return self.run_sync(now_ms(), tag, &repo);
+        }
+
+        // No choice on record yet. The board follows the checkout it lives in;
+        // the settings are not a source while a checkout exists, so a list meant
+        // for one project can never pull another project's issues here.
+        let sources = self.sync_sources();
+        let checkouts = sources.iter().filter(|source| source.checkout).count();
+        if checkouts > 1 {
+            let _ = host::post_view_message(VIEW, &protocol::sync_choose(&sources, &self.scope));
+            return dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.choose"));
+        }
+        if let Some(source) = sources.iter().find(|source| source.checkout) {
+            let repo = source.repo.clone();
+            self.board.sync.config.repo = repo.clone();
+            let _ = store::save(self.project.as_ref(), &self.board);
+            self.post_state();
+            return self.run_sync(now_ms(), tag, &repo);
+        }
+        // No checkout anywhere: the `sync.repos` list decides, and when that is
+        // empty too the pull itself names the settings to fill in.
+        self.run_sync(now_ms(), tag, "")
     }
 
     /// One pull: read the project page by page, tell the page how far it got,
@@ -1189,6 +1209,97 @@ mod tests {
             latest_of(&host, VIEW, "state").unwrap()["sync"]["project"].as_str(),
             Some("thridhero/task-board-plugin")
         );
+    }
+
+    /// One repository's issues, as the page asks for them: an empty connection.
+    fn empty_issues_page() -> openidea_plugin::HttpResponse {
+        openidea_plugin::HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"data":{"repository":{"issues":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}"#.to_vec(),
+        }
+    }
+
+    /// The repository the request is for, read from the GraphQL body.
+    fn pulled_repository(request: &openidea_plugin::HttpRequest) -> String {
+        let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or(b"")).to_owned();
+        body.match_indices(r#""name":""#)
+            .map(|(at, tag)| &body[at + tag.len()..])
+            .find_map(|rest| rest.split('"').next())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The board follows the project it lives in: a repository list in the
+    /// settings, meant for another project, cannot pull that project's issues.
+    #[test]
+    fn a_settings_repository_does_not_replace_the_open_project() {
+        let host = test_host();
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
+        host.set_vcs_remotes(&[("origin", "git@github.com:acme/api.git")]);
+        host.set_setting(SETTING_REPOS, "\"acme/other\"");
+        let pulled = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&pulled);
+        host.on_fetch(move |request| {
+            recorded.borrow_mut().push(pulled_repository(request));
+            Ok(empty_issues_page())
+        });
+        let mut plugin = activate(&host);
+
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+
+        assert_eq!(pulled.borrow().as_slice(), ["api"], "the open project is what is pulled");
+        assert!(latest_of(&host, VIEW, "sync-choose").is_none(), "one checkout needs no menu");
+        assert_eq!(plugin.board.sync.config.repo, "acme/api");
+        assert_eq!(plugin.board.sync.config.project_title.as_deref(), Some("acme/api"));
+    }
+
+    /// Folders attached to the project are offered before anything is pulled, so
+    /// the board never silently adopts another project's issues; the pick is what
+    /// the pull follows.
+    #[test]
+    fn attached_folders_are_offered_and_the_pick_limits_the_pull() {
+        let host = test_host();
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
+        // The IDE names no remote: each checkout is read from `.git/config`, as an
+        // attached folder is in the real host.
+        host.set_vcs_remotes(&[]);
+        host.add_file(".git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/api.git\n");
+        host.add_file(
+            ".openidea/workspace.json",
+            r#"{"version":1,"name":"Acme","projects":["/project","/project/apps/web"]}"#,
+        );
+        host.add_file("apps/web/.git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/web.git\n");
+        let pulled = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&pulled);
+        host.on_fetch(move |request| {
+            recorded.borrow_mut().push(pulled_repository(request));
+            Ok(empty_issues_page())
+        });
+        let mut plugin = activate(&host);
+
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+
+        let choose = latest_of(&host, VIEW, "sync-choose").expect("the menu offers the projects");
+        let sources = choose["sources"].as_array().unwrap().clone();
+        assert_eq!(sources.len(), 2, "the project and the folder attached to it: {choose}");
+        assert_eq!(sources[0]["repo"].as_str(), Some("acme/api"));
+        assert_eq!(sources[0]["current"].as_bool(), Some(true));
+        assert_eq!(sources[1]["repo"].as_str(), Some("acme/web"));
+        assert_eq!(sources[1]["current"].as_bool(), Some(false));
+        assert!(pulled.borrow().is_empty(), "nothing is pulled before the choice");
+        // The page's own dialog opens on the message the plugin sent.
+        let toast = latest_of(&host, VIEW, "toast").unwrap();
+        assert_eq!(toast["level"].as_str(), Some("info"));
+
+        board(&host, &mut plugin, r#"{"op":"sync-now","repo":"acme/web"}"#);
+
+        assert_eq!(pulled.borrow().as_slice(), ["web"], "the pick is what the pull follows");
+        assert_eq!(plugin.board.sync.config.repo, "acme/web");
+        assert!(latest_of(&host, VIEW, "sync-done").is_some());
+        // The remembered pick is offered unchanged on the next snapshot.
+        board(&host, &mut plugin, r#"{"op":"state"}"#);
+        assert_eq!(latest_of(&host, VIEW, "state").unwrap()["sync"]["repo"].as_str(), Some("acme/web"));
     }
 
     #[test]
@@ -2092,6 +2203,19 @@ mod tests {
         assert!(manifest.contains("label = \"GitHub token\""), "the secret needs a settings-page label");
         let settings = std::fs::read_to_string("settings.json").unwrap();
         assert!(!settings.to_ascii_lowercase().contains("token"), "the token must not be a settings property");
+        // The settings page shows the descriptions from the manifest, translated
+        // by the catalog: a description the catalog does not key is shown raw.
+        let catalog = i18n::page_strings("en");
+        let parsed: Value = serde_json::from_str(&settings).unwrap();
+        for (name, property) in parsed["properties"].as_object().unwrap() {
+            for field in ["title", "description"] {
+                let text = property[field].as_str().unwrap_or_else(|| panic!("{name} has no {field}"));
+                assert!(
+                    catalog.contains_key(text),
+                    "{name}.{field} is not in the catalog, so the settings page cannot translate it: {text}"
+                );
+            }
+        }
     }
 }
 

@@ -13,14 +13,14 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `screenshots/board-narrow-dark-zh.png` | 窄工具窗口（竖排分组） |
-| `screenshots/board-wide-light-zh.png` | 加宽后的三列看板（浅色主题） |
-| `screenshots/board-wide-dark-en.png` | 英文目录 |
-| `screenshots/board-empty-dark-zh.png` | 空看板 |
-| `screenshots/board-menu-dark-zh.png` | 卡片右键菜单（查看详情 / 编辑 / 发送到 Agent / 删除） |
-| `screenshots/detail-dark-zh.png` | 详情对话框（Markdown 预览、可拉伸） |
-| `screenshots/detail-light-en.png` | 详情对话框（浅色主题 / 英文） |
-| `screenshots/detail-new-dark-zh.png` | 新建任务对话框 |
+| `screenshots/board-narrow-dark-zh.png` | 380×880、深色、中文界面：三列变成**竖排分组**（3 / 2 / 1 张），窄工具窗口里卡片不会被挤成一条；到期卡片带警示色细轨与「到期」标记，从 GitHub 拉来的卡片带 `acme/api#41` 引用和「两边都改过」标记。工具条保留「新建任务」、缩短的搜索框、到期计数以及拉取 / 清除 / 刷新三个图标按钮。 |
+| `screenshots/board-wide-light-zh.png` | 1180×760、浅色、中文界面：同样六张卡片排成并排三列（每列 377 px）；到期的卡片在「待办」，GitHub 冲突卡片在「进行中」，已完成的在「已完成」。工具条是完整的搜索框与同一组图标按钮。 |
+| `screenshots/board-wide-dark-en.png` | 同一块看板换到深色 + 英文目录：**New task**、**Todo / Doing / Done**、**Due·today …**、**Changed on both sides** 全是英文；卡片标题与详情保持原样（这里是中文），说明切换语言只换界面、不动数据。 |
+| `screenshots/board-empty-dark-zh.png` | 380×880、深色、中文界面：空看板——居中的空状态标题与说明，下面是「新建任务」按钮；三列隐藏，工具条（新建任务、搜索框、图标按钮）仍在。 |
+| `screenshots/board-menu-dark-zh.png` | 卡片右键菜单（172×139 px）：「查看详情 / 编辑 / 发送到 Agent」，分隔线后是危险色的「删除」；菜单贴着指针、保持在 380 px 窗口内、默认焦点在第一项，并在被打开的卡片上留强调色边框。 |
+| `screenshots/detail-dark-zh.png` | 720×620、深色、中文界面：详情页的**预览**状态——标题、渲染后的 Markdown（标题、加粗、行内代码、三项勾选清单、链接、引用）以及就地显示的粘贴截图；随后是状态与执行时间字段，页脚是「发送到 Agent」（主按钮）与「删除」。 |
+| `screenshots/detail-light-en.png` | 同一任务在 720×620、浅色 + 英文下：表单文案与按钮是英文，Markdown 内容仍是中文——语言只换界面、不改用户写的字；同一张粘贴截图照样内联显示。 |
+| `screenshots/detail-new-dark-zh.png` | 720×620、深色、中文界面：空白的新建任务表单（编辑状态）——标题、详情输入框（下方是粘贴提示）、状态默认「待办」、执行时间留空，页脚是「新建任务」（主按钮）与「取消」；此时还没有时间戳和 GitHub 来源。 |
 
 ## 功能
 
@@ -59,8 +59,8 @@
 工具条右侧的云朵按钮**按一次拉一次**，不做后台轮询。
 
 - **连接**：令牌是一个**声明的密钥（secret）**，在 **设置 › 插件 › 任务看板 › 密钥** 里填写（就在来源设置同一页；字段显示「已存储 / 未设置」，可以替换或移除）。classic PAT 需要 `repo` 权限（只有拉 Projects v2 看板时才加 `read:project`）；fine-grained 令牌需要 Repository › Issues: Read（只有项目模式才加 Organization › Projects: Read）。值进**系统凭证存储**（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service），**不进 `settings.json`、不进看板文件、不进日志**；请求头里由 IDE 替换 `{{secret:github_token}}`，插件本身从来看不到它。**Connect GitHub**（以及第一次点按钮）只用来确认令牌属于谁；没有令牌时按钮会直接告诉你该去哪里填。密钥属于 IDE 用户而不是项目：一个令牌服务所有项目。
-- **来源**：`sync.project` 留空时，拉取的是**当前打开的 GitHub 仓库的 issue**（读它的 `origin`，也就是仓库的 `/issues` 页面）；`sync.repos` 可以列出多个 `owner/repo`（或仓库链接）来拉取。填上 Projects v2 看板链接或 `owner/number`，则拉取那个**看板**；填仓库链接或 `owner/repo`，则拉取该仓库的 issue。Git 只给出仓库，给不出项目编号；没关联到仓库的看板必须显式填写。
-- **同时打开多个项目**：看板里能看到多个 GitHub 仓库时（当前项目、其他打开的项目、它们附加的目录，以及「仓库」设置里列出的），第一次同步会先问一次跟随哪个项目。选择**按看板记住**，之后点云朵不会悄悄拉成别的项目；云朵旁边的勾选按钮随时可以重新打开菜单。IDE 没暴露出来的 checkout，可以在菜单输入框里填 `owner/repo` 或仓库链接。
+- **来源**：拉取的是**看板所在的当前项目**的 issue（读它这个 GitHub checkout 的 `origin`，也就是仓库的 `/issues` 页面）。`sync.repos` 只在当前项目**本身不是 GitHub 仓库**时作为来源。填上 Projects v2 看板链接或 `owner/number`，则拉取那个**看板**（跨多个仓库的看板会被收窄到当前项目）；填仓库链接或 `owner/repo`，则拉取该仓库的 issue。Git 只给出仓库，给不出项目编号；没关联到仓库的看板必须显式填写。
+- **附加项目（Attach Project）**：附加目录属于同一个项目，所以按钮**先问一次**而不是猜：菜单里列出当前项目与它的附加目录（当前项目在最前并标「当前项目」），还有**过滤框**收紧长列表。选择**按看板记住**，之后点云朵就跟随那个项目，不会悄悄拉成别的项目；云朵旁边的勾选按钮随时可以重新打开菜单。IDE 没暴露出来的 checkout，可以在菜单输入框里填 `owner/repo` 或仓库链接。
 - **列**：Projects v2 看板用它的 `Status` 单选项——`Todo`/`Backlog` → 待办，`In Progress`/`In review` → 进行中，`Done` → 已完成；选项名比较时忽略大小写和多余空格。仓库 issue 用自己的状态：`CLOSED` → 已完成，`OPEN` → 待办；OPEN 且带 `In Progress`/`Doing`/`In review` 标签 → 进行中。
 - **只拉 issue**：仓库 issue 连接本身不含 Pull Request；项目看板模式会跳过 Pull Request、DraftIssue 和已归档条目。
 - **你的改动不会被覆盖**：插件记住每张卡片上次同步后的指纹。你改过标题/详情/列，GitHub 又改过同一个 issue 的**内容**时，卡片打上「两边都改过」，内容保持**你的版本**，详情里给「保留我的 / 采用 GitHub 的」两个按钮。选了「保留我的」之后，GitHub 再改这个 issue 会**再问一次**，而不是悄悄覆盖你写的字；只有「采用 GitHub 的」才解锁。只改标签之类的元数据不会制造冲突。

@@ -437,11 +437,19 @@ mod tests {
         assert!(message.contains(r#""executeAt":2"#), "{message}");
         assert!(message.contains(r#""connected":true"#), "{message}");
         assert!(message.contains(r#""scope":"/project""#), "{message}");
-        let sources = [crate::github::SyncSource { repo: "acme/api".into(), label: "api".into() }];
+        let sources = [crate::github::SyncSource {
+            repo: "acme/api".into(),
+            label: "api".into(),
+            current: true,
+            checkout: true,
+        }];
         board.sync.config.repo = "acme/api".into();
         let message = state(&board, 42, true, &sources, "/project");
         assert!(message.contains(r#""repo":"acme/api""#), "{message}");
-        assert!(message.contains(r#""sources":[{"label":"api","repo":"acme/api"}]"#), "{message}");
+        assert!(
+            message.contains(r#""sources":[{"checkout":true,"current":true,"label":"api","repo":"acme/api"}]"#),
+            "{message}"
+        );
         assert!(sync_choose(&sources, "/project").contains(r#""op":"sync-choose""#));
         assert_eq!(toast("error", "boom", "/p"), r#"{"level":"error","message":"boom","op":"toast","scope":"/p"}"#);
 

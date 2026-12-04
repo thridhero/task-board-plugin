@@ -47,7 +47,10 @@
       conflicts: 0,
       project: null,
       repo: null,
-      sources: []
+      sources: [],
+      /* The menu's own search text: it narrows the list to the project the user
+       * types, without changing what the board follows. */
+      filter: ""
     }
   };
 
@@ -207,7 +210,11 @@
       .map(function (source) {
         return {
           repo: String(source.repo),
-          label: typeof source.label === "string" && source.label ? source.label : String(source.repo)
+          label: typeof source.label === "string" && source.label ? source.label : String(source.repo),
+          /* The checkout this board lives in: the default a click pulls. */
+          current: !!source.current,
+          /* A folder on disk, as opposed to a repository only the settings name. */
+          checkout: !!source.checkout
         };
       });
   }
@@ -223,7 +230,7 @@
     state.sync.repo = typeof sync.repo === "string" && sync.repo ? sync.repo : null;
     state.sync.sources = readSources(sync.sources);
     if (!dom.syncMenu || dom.syncMenu.hidden) return;
-    if (state.sync.sources.length > 1) renderSyncMenu();
+    if (state.sync.sources.length) renderSyncMenu();
     else closeSyncMenu(false);
   }
 
@@ -236,7 +243,9 @@
     dom.syncButton.classList.toggle("is-syncing", sync.syncing);
     dom.syncButton.dataset.conflict = sync.conflicts > 0 ? "true" : "false";
     if (dom.syncSource) {
-      dom.syncSource.hidden = sync.sources.length <= 1;
+      /* The menu is the way to another repository even when the board already
+       * follows one, so it stays reachable whenever there is any candidate. */
+      dom.syncSource.hidden = sync.sources.length === 0;
       dom.syncSource.disabled = sync.syncing;
     }
     let label;
@@ -267,10 +276,11 @@
   function openSyncMenu() {
     if (!dom.syncMenu || !dom.syncButton) return;
     closeMenu(false);
+    state.sync.filter = "";
     renderSyncMenu();
     dom.syncMenu.hidden = false;
     positionSyncMenu();
-    const first = dom.syncMenu.querySelector(".card-menu__item, .sync-menu__input");
+    const first = dom.syncMenu.querySelector(".sync-menu__filter, .card-menu__item, .sync-menu__input");
     if (first) first.focus({ preventScroll: true });
   }
 
@@ -283,9 +293,15 @@
   }
 
   /** Draws the list of repositories plus the free-form entry that covers an
-   * attached project the IDE does not expose a remote for. */
+   * attached project the IDE does not expose a remote for. The row of the
+   * project this board lives in is marked, because that is what a plain click
+   * pulls; the search box narrows the list to the project the user types. */
   function renderSyncMenu() {
     if (!dom.syncMenu) return;
+    /* The rows are rebuilt in place on every keystroke of the filter, so the
+     * caret stays where the user left it. */
+    const focus = document.activeElement;
+    const caret = focus && focus.classList.contains("sync-menu__filter") ? focus.selectionStart : null;
     dom.syncMenu.innerHTML = "";
     dom.syncMenu.setAttribute("aria-label", t("ui.sync.choose"));
 
@@ -299,7 +315,39 @@
     hint.textContent = t("ui.sync.chooseHint");
     dom.syncMenu.appendChild(hint);
 
-    state.sync.sources.forEach(function (source) {
+    const list = document.createElement("div");
+    list.className = "sync-menu__list";
+
+    /* The search field stays above the scrolling list, so a long project list
+     * never hides the box that narrows it. */
+    let search = null;
+    if (state.sync.sources.length > 2) {
+      search = document.createElement("input");
+      search.type = "text";
+      search.className = "sync-menu__filter";
+      search.autocomplete = "off";
+      search.spellcheck = false;
+      search.value = state.sync.filter;
+      search.placeholder = t("ui.sync.filterHint");
+      search.setAttribute("aria-label", t("ui.sync.filterHint"));
+      search.addEventListener("input", function () {
+        state.sync.filter = search.value;
+        renderSyncMenu();
+      });
+      dom.syncMenu.appendChild(search);
+    }
+    dom.syncMenu.appendChild(list);
+
+    const wanted = normalizeSyncFilter(state.sync.filter);
+    const shown = state.sync.sources.filter(function (source) {
+      if (!wanted) return true;
+      return (
+        normalizeSyncFilter(source.label).indexOf(wanted) >= 0 ||
+        normalizeSyncFilter(source.repo).indexOf(wanted) >= 0
+      );
+    });
+
+    shown.forEach(function (source) {
       const row = document.createElement("button");
       row.type = "button";
       row.className = "card-menu__item sync-menu__item";
@@ -322,13 +370,26 @@
       repo.textContent = source.repo;
       text.appendChild(label);
       text.appendChild(repo);
+      if (source.current) {
+        const badge = document.createElement("span");
+        badge.className = "sync-menu__badge";
+        badge.textContent = t("ui.sync.current");
+        text.appendChild(badge);
+      }
       row.appendChild(text);
 
       row.addEventListener("click", function () {
         chooseSyncSource(source.repo);
       });
-      dom.syncMenu.appendChild(row);
+      list.appendChild(row);
     });
+
+    if (!shown.length) {
+      const empty = document.createElement("div");
+      empty.className = "sync-menu__empty";
+      empty.textContent = t("ui.sync.filterEmpty");
+      list.appendChild(empty);
+    }
 
     const sep = document.createElement("div");
     sep.className = "card-menu__sep";
@@ -360,6 +421,25 @@
     manual.appendChild(input);
     manual.appendChild(go);
     dom.syncMenu.appendChild(manual);
+
+    if (!dom.syncMenu.hidden && search && caret !== null) {
+      /* A keystroke in the filter rebuilt the rows: put the caret back where it
+       * was, so typing continues instead of stopping after one letter, and
+       * fit the shorter list into the window again. The menu's opening focus
+       * and first placement are `openSyncMenu`'s job. */
+      search.focus({ preventScroll: true });
+      search.setSelectionRange(caret, caret);
+      positionSyncMenu();
+    }
+  }
+
+  /** The search text, compared the way the repository names are: trimmed, lower
+   * case, extra spaces folded. */
+  function normalizeSyncFilter(text) {
+    return String(text || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
   }
 
   function chooseSyncSource(repo) {
@@ -385,7 +465,9 @@
   function syncMenuFocusables() {
     if (!dom.syncMenu) return [];
     return Array.prototype.slice.call(
-      dom.syncMenu.querySelectorAll(".card-menu__item, .sync-menu__input, .sync-menu__go")
+      dom.syncMenu.querySelectorAll(
+        ".card-menu__item, .sync-menu__filter, .sync-menu__input, .sync-menu__go"
+      )
     );
   }
 
@@ -1127,7 +1209,8 @@
         return;
       }
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-      if (event.target && event.target.classList && event.target.classList.contains("sync-menu__input")) return;
+      const tag = event.target && event.target.classList;
+      if (tag && (tag.contains("sync-menu__input") || tag.contains("sync-menu__filter"))) return;
       const items = syncMenuFocusables();
       if (!items.length) return;
       event.preventDefault();

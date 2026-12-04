@@ -173,6 +173,12 @@ struct RemoteIssue {
 pub struct SyncSource {
     pub repo: String,
     pub label: String,
+    /// The checkout the board lives in: the default source, offered first.
+    pub current: bool,
+    /// A folder on disk (the current project or one attached to it), as opposed
+    /// to a repository that only the settings name. Only a checkout is a project
+    /// the board can follow; a setting entry is a repository, not a project.
+    pub checkout: bool,
 }
 
 /// The repositories a run takes; empty takes every one.
@@ -271,7 +277,17 @@ fn run_project(
         }
     };
 
-    let filter = RepoFilter::new(&board.sync.config.repo_filter, default_repo, &owner);
+    // A board can hold items from several repositories. The repository picked in
+    // the menu narrows it to that project; otherwise the `sync.repos` list is
+    // the filter, and with neither the open project's remote is (when it belongs
+    // to the same owner), so a board shared by an organisation follows the
+    // project it is open in instead of flooding the columns.
+    let chosen = board.sync.config.repo.trim();
+    let filter = if chosen.is_empty() {
+        RepoFilter::new(&board.sync.config.repo_filter, default_repo, &owner)
+    } else {
+        RepoFilter::from_repos(&[chosen.to_owned()])
+    };
     let mut counts = Counts::default();
     let mut seen: HashSet<(String, u64)> = HashSet::new();
     let mut after: Option<String> = None;
@@ -385,27 +401,32 @@ fn run_repository_issues(
     Ok(counts)
 }
 
-/// The repositories whose issues a pull takes: the one picked in the sync
-/// menu, then the repository named by the project setting, then the
-/// `sync.repos` list, and finally the open project's GitHub remote. An explicit
-/// `owner/repo` is a filter of its own: it does not silently pull the other
-/// entries of `sync.repos` as well.
+/// The repositories whose issues a pull takes: the one picked in the sync menu,
+/// then the project the board lives in, and only then the `sync.repos` list —
+/// which is what a folder that is not a GitHub checkout (or a window without a
+/// project) falls back to. An explicit `owner/repo` is a filter of its own: it
+/// does not silently pull the other entries of `sync.repos` as well.
 fn repository_list(configured: &str, fallback: &str, explicit: Option<&str>) -> Result<Vec<String>, Failure> {
-    let mut entries: Vec<String> = match explicit.filter(|entry| !entry.trim().is_empty()) {
+    let entries: Vec<String> = match explicit.filter(|entry| !entry.trim().is_empty()) {
         Some(entry) => vec![entry.to_owned()],
-        None => configured
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .map(str::to_owned)
-            .collect(),
+        None => {
+            let fallback = fallback.trim();
+            if fallback.is_empty() {
+                configured
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                // The open project is the source; a list in the settings must not
+                // quietly turn one project's board into another project's issues.
+                vec![fallback.to_owned()]
+            }
+        }
     };
     if entries.is_empty() {
-        let fallback = fallback.trim();
-        if fallback.is_empty() {
-            return Err(Failure::NotConnected);
-        }
-        entries.push(fallback.to_owned());
+        return Err(Failure::NotConnected);
     }
     let mut unique: Vec<String> = Vec::new();
     for entry in entries {
@@ -656,45 +677,128 @@ pub fn repo_from_remotes(remotes: &[(String, String)]) -> String {
     String::new()
 }
 
-/// The repositories a sync run can pull: the board's own project first, the
-/// other open projects, the folders attached to any of them, and finally a
-/// repository picked earlier (so it stays visible even when its checkout was
-/// closed). A plain project's `.git/config` is read for its attachments because
-/// the IDE's project API only exposes one remote set per window.
+/// The repositories a sync run can take: the board's own project first, then the
+/// folders attached to it, and finally what the settings name (so the menu can
+/// still switch to a repository after a board has one on record). Projects open
+/// in other windows are never offered: the board belongs to this project, and a
+/// pull must not follow another one.
 pub fn sources(board: &Board, current: Option<&Project>) -> Vec<SyncSource> {
     let mut out: Vec<SyncSource> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    if let Some(project) = current {
-        if let Some((repo, label)) = project_source(project) {
-            push_source(&mut out, &mut seen, repo, label);
-        }
-        workspace_sources(project, &mut out, &mut seen);
-    }
-    if let Ok(projects) = host::projects() {
-        for project in &projects {
-            if let Some((repo, label)) = project_source(project) {
-                push_source(&mut out, &mut seen, repo, label);
+    let open = host::projects().unwrap_or_default();
+    match current {
+        Some(project) => {
+            for member in workspace_members(project) {
+                if let Some(repo) = repo_of(project, &member.root, &open) {
+                    push_source(&mut out, &mut seen, repo, member.label, member.current, true);
+                }
             }
-            workspace_sources(project, &mut out, &mut seen);
+        }
+        // A window without a project has no board of its own to follow, so every
+        // open project is an equal candidate.
+        None => {
+            for project in &open {
+                if let Some((repo, label)) = project_source(project) {
+                    push_source(&mut out, &mut seen, repo, label, false, true);
+                }
+            }
         }
     }
-    // Repositories named in the settings are offered too, so the menu can switch
-    // between them after a board has a repository on record.
+    // Repositories named in the settings are offered too, but they are not a
+    // checkout: they name an issue source, not a project this board lives in.
     for entry in board.sync.config.repo_filter.split(',') {
         if let Some(repo) = parse_repo_input(entry) {
-            push_source(&mut out, &mut seen, repo.clone(), repo);
+            push_source(&mut out, &mut seen, repo.clone(), repo, false, false);
         }
     }
     if parse_project(board.sync.config.project.trim()).is_none()
         && let Some(repo) = parse_repo_input(&board.sync.config.project)
     {
-        push_source(&mut out, &mut seen, repo.clone(), repo);
+        push_source(&mut out, &mut seen, repo.clone(), repo, false, false);
     }
     let chosen = board.sync.config.repo.trim();
-    if !chosen.is_empty() {
-        push_source(&mut out, &mut seen, chosen.to_owned(), chosen.to_owned());
+    if !chosen.is_empty() && !out.iter().any(|source| source.repo.eq_ignore_ascii_case(chosen)) {
+        // A repository typed into the menu for a checkout the IDE does not
+        // expose stays visible, so the menu can show what is being followed.
+        push_source(&mut out, &mut seen, chosen.to_owned(), chosen.to_owned(), false, false);
     }
     out
+}
+
+/// A folder the board can follow: its absolute path, the folder name the menu
+/// shows, and whether it is the project the board lives in.
+struct Member {
+    root: String,
+    label: String,
+    current: bool,
+}
+
+/// The project's own checkout first, then each folder attached to it. Attaching
+/// folders writes `.openidea/workspace.json` in the primary project with the
+/// primary folder first, so that manifest is the membership list; the IDE's own
+/// project API only exposes one remote set per window.
+fn workspace_members(project: &Project) -> Vec<Member> {
+    let primary = project.root().unwrap_or_default();
+    let mut out: Vec<Member> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let push = |root: &str, out: &mut Vec<Member>, seen: &mut HashSet<String>| {
+        if root.trim().is_empty() || !seen.insert(normalized_root(root)) {
+            return;
+        }
+        out.push(Member {
+            root: root.to_owned(),
+            label: folder_name(root),
+            current: same_root(root, &primary),
+        });
+    };
+    if !primary.is_empty() {
+        push(&primary, &mut out, &mut seen);
+    }
+    for root in attached_roots(project) {
+        push(&root, &mut out, &mut seen);
+    }
+    out
+}
+
+/// The folders attached to `project`, as `.openidea/workspace.json` lists them.
+/// An unreadable or absent manifest is a project without attachments.
+fn attached_roots(project: &Project) -> Vec<String> {
+    let Ok(text) = project.read_file(".openidea/workspace.json") else { return Vec::new() };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    let Some(members) = value.get("projects").and_then(Value::as_array) else { return Vec::new() };
+    members.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// The GitHub repository of the checkout at `root`: through the IDE's own git
+/// discovery when it hands out a project handle for that folder, else by reading
+/// its `.git/config` — which also covers an attached folder the host does not
+/// expose as a project, and a plugin without `vcs.read`.
+fn repo_of(project: &Project, root: &str, open: &[Project]) -> Option<String> {
+    if let Some(handle) = open.iter().find(|candidate| same_root(&folder_root(candidate), root))
+        && let Ok(remotes) = handle.vcs_remotes()
+    {
+        let repo = repo_from_remotes(&remotes);
+        if !repo.is_empty() {
+            return Some(repo);
+        }
+    }
+    repo_at(project, root)
+}
+
+fn folder_root(project: &Project) -> String {
+    project.root().unwrap_or_default()
+}
+
+/// The same folder told by two handles: `/`-separated, without a trailing
+/// separator, and case-insensitive on Windows.
+fn same_root(left: &str, right: &str) -> bool {
+    !left.is_empty() && !right.is_empty() && normalized_root(left) == normalized_root(right)
+}
+
+fn normalized_root(root: &str) -> String {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    if cfg!(windows) { root.to_ascii_lowercase() } else { root.to_owned() }
 }
 
 /// `(owner/repo, folder name)` for a project's own checkout.
@@ -704,28 +808,18 @@ fn project_source(project: &Project) -> Option<(String, String)> {
     (!repo.is_empty()).then(|| (repo, folder_name(&root)))
 }
 
-fn push_source(out: &mut Vec<SyncSource>, seen: &mut HashSet<String>, repo: String, label: String) {
+fn push_source(
+    out: &mut Vec<SyncSource>,
+    seen: &mut HashSet<String>,
+    repo: String,
+    label: String,
+    current: bool,
+    checkout: bool,
+) {
     if repo.is_empty() || !seen.insert(repo.to_ascii_lowercase()) {
         return;
     }
-    out.push(SyncSource { repo, label });
-}
-
-/// The GitHub repositories of the folders attached to `project`. The primary
-/// root's `.openidea/workspace.json` lists them (the primary folder first), and
-/// each one's `.git/config` names its remote: the project API does not run VCS
-/// discovery over attachments. Anything unreadable (a container workspace, a
-/// worktree the sandbox refuses, a non-GitHub remote) is simply skipped.
-fn workspace_sources(project: &Project, out: &mut Vec<SyncSource>, seen: &mut HashSet<String>) {
-    let Ok(text) = project.read_file(".openidea/workspace.json") else { return };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else { return };
-    let Some(members) = value.get("projects").and_then(Value::as_array) else { return };
-    for member in members {
-        let Some(path) = member.as_str() else { continue };
-        if let Some(repo) = repo_at(project, path) {
-            push_source(out, seen, repo, folder_name(path));
-        }
-    }
+    out.push(SyncSource { repo, label, current, checkout });
 }
 
 /// The GitHub repository of the checkout at `root`, read from `.git/config`.
@@ -1680,10 +1774,15 @@ mod tests {
     fn a_picked_repository_replaces_the_settings_list_instead_of_joining_it() {
         let repos = repository_list("acme/api, acme/web", "acme/fallback", Some("acme/attached")).unwrap();
         assert_eq!(repos, ["acme/attached"]);
+        // The open project is the source: a list in the settings cannot pull
+        // another project's issues into this board.
         let repos = repository_list("acme/api, acme/web", "acme/fallback", None).unwrap();
-        assert_eq!(repos, ["acme/api", "acme/web"]);
-        let repos = repository_list("", "acme/fallback", None).unwrap();
         assert_eq!(repos, ["acme/fallback"]);
+        // The settings list is what a folder without a GitHub checkout uses.
+        let repos = repository_list("acme/api, acme/web", "", None).unwrap();
+        assert_eq!(repos, ["acme/api", "acme/web"]);
+        // Neither: the setup hint, not a request.
+        assert_eq!(repository_list("", "", None).unwrap_err(), Failure::NotConnected);
     }
 
     #[test]
@@ -1699,6 +1798,78 @@ mod tests {
         assert_eq!(repo_from_git_config(config).as_deref(), Some("acme/api"));
         let elsewhere = "[remote \"origin\"]\n\turl = https://example.com/acme/api.git\n";
         assert_eq!(repo_from_git_config(elsewhere), None);
+    }
+
+    #[test]
+    fn the_menu_offers_the_projects_checkout_and_its_attached_folders() {
+        let host = MockHost::install().with_capabilities(&["storage", "project.read", "vcs.read"]);
+        // No remotes through the IDE: each folder names itself in `.git/config`,
+        // which is also how an attached folder is read in the real host.
+        host.set_vcs_remotes(&[]);
+        host.add_file(".git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/api.git\n");
+        host.add_file(
+            ".openidea/workspace.json",
+            r#"{"version":1,"name":"Acme","projects":["/project","/project/apps/web","/project/apps/docs"]}"#,
+        );
+        host.add_file("apps/web/.git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/web.git\n");
+        // A non-GitHub checkout cannot be pulled, and a nested repository that was
+        // never attached is not part of this project.
+        host.add_file("apps/docs/.git/config", "[remote \"origin\"]\n\turl = https://gitlab.com/acme/docs.git\n");
+        host.add_file("vendor/thing/.git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/thing.git\n");
+        host.add_project("/elsewhere");
+
+        let project = host.invocation().project().expect("mock project");
+        let sources = sources(&Board::new(), Some(&project));
+        assert_eq!(
+            sources,
+            [
+                SyncSource { repo: "acme/api".into(), label: "project".into(), current: true, checkout: true },
+                SyncSource { repo: "acme/web".into(), label: "web".into(), current: false, checkout: true },
+            ],
+            "the project first, then its attached folders, and nothing else"
+        );
+    }
+
+    #[test]
+    fn a_project_without_attachments_offers_only_itself() {
+        let host = MockHost::install().with_capabilities(&["storage", "project.read", "vcs.read"]);
+        host.set_vcs_remotes(&[]);
+        host.add_file(".git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/api.git\n");
+        let project = host.invocation().project().expect("mock project");
+        let sources = sources(&Board::new(), Some(&project));
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].current && sources[0].checkout);
+        assert_eq!(sources[0].repo, "acme/api");
+    }
+
+    #[test]
+    fn the_settings_repositories_are_offered_but_are_not_a_checkout() {
+        let host = MockHost::install().with_capabilities(&["storage", "project.read", "vcs.read"]);
+        host.set_vcs_remotes(&[]);
+        host.add_file(".git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/api.git\n");
+        let project = host.invocation().project().expect("mock project");
+        let mut board = Board::new();
+        board.sync.config.repo_filter = "https://github.com/acme/extra".into();
+        let sources = sources(&board, Some(&project));
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0].current && sources[0].checkout);
+        assert_eq!(sources[1].repo, "acme/extra");
+        assert!(!sources[1].checkout, "a repository named in the settings is not a project");
+        assert!(!sources[1].current);
+    }
+
+    #[test]
+    fn a_repository_picked_for_a_board_the_ide_does_not_expose_stays_in_the_menu() {
+        let host = MockHost::install().with_capabilities(&["storage", "project.read", "vcs.read"]);
+        host.set_vcs_remotes(&[]);
+        host.add_file(".git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/api.git\n");
+        let project = host.invocation().project().expect("mock project");
+        let mut board = Board::new();
+        board.sync.config.repo = "acme/typed".into();
+        let sources = sources(&board, Some(&project));
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[1].repo, "acme/typed");
+        assert!(!sources[1].checkout);
     }
 }
 
