@@ -21,6 +21,9 @@
   const MAX_SHOTS = 4;
   const MAX_IMAGE_BYTES = 300 * 1024;
   const MAX_EDGE = 1600;
+  /* How many project files one `@` query draws: the list is a picker, not a
+   * browser, and the plugin sends the rest for the next keystroke to filter. */
+  const MAX_MENTIONS = 40;
 
   const state = {
     locale: "en",
@@ -33,6 +36,15 @@
     detailsMode: "edit",
     images: {},
     afterPaste: false,
+    /* The project's files for `@` (`null` until the plugin answers), each with
+     * its lower-cased forms so filtering does not fold the same path twice. */
+    files: null,
+    filesTruncated: false,
+    filesAsked: false,
+    /* The open completion: the `@query` it replaces and the matches it shows. */
+    mention: null,
+    matches: [],
+    activeMatch: -1,
     /* The project this form belongs to; `null` until its init arrives. */
     scope: null,
     ready: false
@@ -129,6 +141,7 @@
           state.task && state.intent !== "edit" && (state.task.details || "").trim() ? "preview" : "edit";
         state.images = {};
         if (window.TaskMarkdown) window.TaskMarkdown.setImages({}, t("ui.details.imageMissing"));
+        closeMention();
         dom.loading.hidden = true;
         applyStrings();
         fill();
@@ -142,6 +155,11 @@
         state.images[message.ref] = message.dataUrl;
         if (window.TaskMarkdown) window.TaskMarkdown.addImage(message.ref, message.dataUrl);
         insertReference(message.ref);
+        break;
+      case "files":
+        state.files = prepareFiles(Array.isArray(message.files) ? message.files : []);
+        state.filesTruncated = message.truncated === true;
+        if (state.mention) refreshMention();
         break;
       case "task":
         state.task = message.task && typeof message.task === "object" ? message.task : state.task;
@@ -174,7 +192,6 @@
     dom.labelTime.textContent = t("ui.panel.timeLabel");
     dom.fieldTitle.placeholder = t("ui.panel.placeholderTitle");
     dom.fieldDetails.placeholder = t("ui.panel.placeholderDetails");
-    dom.timeHint.textContent = t("ui.panel.timeHint");
     dom.timeClear.textContent = t("ui.panel.noTime");
     dom.auto.textContent = t("ui.panel.autosave");
     dom.detailsEdit.textContent = t("ui.panel.edit");
@@ -249,6 +266,7 @@
 
   function setDetailsMode(mode) {
     if (mode === "preview" && state.detailsMode === "edit") autosave();
+    closeMention();
     state.detailsMode = mode;
     applyDetailsMode();
     if (mode === "edit") dom.fieldDetails.focus();
@@ -502,6 +520,7 @@
     } catch (error) {
       // A field that cannot select is still usable.
     }
+    closeMention();
     if (state.afterPaste) {
       state.afterPaste = false;
       setDetailsMode("preview");
@@ -511,6 +530,363 @@
       dom.fieldDetails.focus();
     }
     toast(t("ui.toast.imageInserted"), "info");
+  }
+
+  /* ---------------------------------------------------------- @ mentions */
+
+  /** The project's paths, folded once: filtering runs on every keystroke. */
+  function prepareFiles(paths) {
+    return paths
+      .filter(function (path) {
+        return typeof path === "string" && path.length > 0;
+      })
+      .map(function (path) {
+        const slash = path.lastIndexOf("/");
+        return {
+          path: path,
+          lower: path.toLowerCase(),
+          base: path.slice(slash + 1).toLowerCase()
+        };
+      });
+  }
+
+  /** The `@query` the caret sits at the end of, or `null`. Mirrors the Agents
+   *  composer: only a start-of-text or whitespace-preceded `@` opens the list. */
+  function mentionAt(text, caret) {
+    if (typeof caret !== "number" || caret < 0) return null;
+    const before = text.slice(0, caret);
+    const match = /(^|\s)(@)([^\s@]*)$/.exec(before);
+    if (!match) return null;
+    return { start: caret - match[3].length - 1, end: caret, query: match[3] };
+  }
+
+  /** How well `file` answers `query`: name-prefix beats name-substring, which
+   *  beats a whole-path match, and `0` means it is not shown at all. */
+  function rankMention(file, query) {
+    if (file.base.startsWith(query)) return 4;
+    if (file.base.includes(query)) return 3;
+    if (file.lower.startsWith(query)) return 2;
+    if (file.lower.includes(query)) return 1;
+    return 0;
+  }
+
+  function filterFiles(files, query) {
+    if (!query) return files.slice(0, MAX_MENTIONS);
+    const wanted = query.toLowerCase();
+    const scored = [];
+    files.forEach(function (file) {
+      const rank = rankMention(file, wanted);
+      if (rank > 0) scored.push({ file: file, rank: rank });
+    });
+    scored.sort(function (left, right) {
+      if (left.rank !== right.rank) return right.rank - left.rank;
+      if (left.file.path.length !== right.file.path.length) {
+        return left.file.path.length - right.file.path.length;
+      }
+      return left.file.path < right.file.path ? -1 : left.file.path > right.file.path ? 1 : 0;
+    });
+    return scored.slice(0, MAX_MENTIONS).map(function (entry) {
+      return entry.file;
+    });
+  }
+
+  /** Re-reads the token under the caret and redraws the list for it. */
+  function refreshMention() {
+    if (state.detailsMode !== "edit" || dom.fieldDetails.hidden) {
+      closeMention();
+      return;
+    }
+    const mention = mentionAt(dom.fieldDetails.value, dom.fieldDetails.selectionStart);
+    if (!mention) {
+      closeMention();
+      return;
+    }
+    const previous = state.matches[state.activeMatch];
+    state.mention = mention;
+    if (state.files === null) {
+      state.matches = [];
+      state.activeMatch = -1;
+      if (!state.filesAsked) {
+        state.filesAsked = true;
+        post({ op: "files" });
+      }
+      renderMentions();
+      return;
+    }
+    state.matches = filterFiles(state.files, mention.query);
+    const kept = previous
+      ? state.matches.findIndex(function (file) {
+          return file.path === previous.path;
+        })
+      : -1;
+    state.activeMatch = state.matches.length === 0 ? -1 : kept >= 0 ? kept : 0;
+    renderMentions();
+  }
+
+  function closeMention() {
+    state.mention = null;
+    state.matches = [];
+    state.activeMatch = -1;
+    if (dom.mentions) {
+      dom.mentions.hidden = true;
+      dom.mentions.replaceChildren();
+    }
+  }
+
+  function escapeHtml(text) {
+    return text.replace(/[&<>"']/g, function (character) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character];
+    });
+  }
+
+  /** `text` with every case-insensitive `query` hit wrapped in `<mark>`. */
+  function highlighted(text, query) {
+    const needle = query.toLowerCase();
+    if (!needle) return escapeHtml(text);
+    const lower = text.toLowerCase();
+    let html = "";
+    let at = 0;
+    let found = lower.indexOf(needle, at);
+    while (found >= 0) {
+      html += escapeHtml(text.slice(at, found));
+      html += "<mark>" + escapeHtml(text.slice(found, found + needle.length)) + "</mark>";
+      at = found + needle.length;
+      found = lower.indexOf(needle, at);
+    }
+    return html + escapeHtml(text.slice(at));
+  }
+
+  function mentionNote(text) {
+    const note = document.createElement("div");
+    note.className = "mentions__note";
+    note.setAttribute("role", "presentation");
+    note.textContent = text;
+    return note;
+  }
+
+  function mentionRow(file, index, query) {
+    const slash = file.path.lastIndexOf("/");
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "mention";
+    row.dataset.index = String(index);
+    row.setAttribute("role", "option");
+    if (index === state.activeMatch) row.classList.add("is-active");
+    row.setAttribute("aria-selected", index === state.activeMatch ? "true" : "false");
+    const folder = document.createElement("span");
+    folder.className = "mention__dir";
+    folder.innerHTML = highlighted(slash >= 0 ? file.path.slice(0, slash + 1) : "", query);
+    const name = document.createElement("span");
+    name.className = "mention__name";
+    name.innerHTML = highlighted(slash >= 0 ? file.path.slice(slash + 1) : file.path, query);
+    row.append(folder, name);
+    return row;
+  }
+
+  function renderMentions() {
+    if (!dom.mentions) return;
+    if (!state.mention) {
+      dom.mentions.hidden = true;
+      dom.mentions.replaceChildren();
+      return;
+    }
+    const popup = dom.mentions;
+    popup.replaceChildren();
+    if (state.files === null) {
+      popup.append(mentionNote(t("ui.files.loading")));
+    } else if (state.matches.length === 0) {
+      popup.append(mentionNote(t("ui.files.empty")));
+    } else {
+      state.matches.forEach(function (file, index) {
+        popup.append(mentionRow(file, index, state.mention.query));
+      });
+      if (state.filesTruncated) {
+        popup.append(mentionNote(fmt("ui.files.truncated", { n: state.files.length })));
+      }
+    }
+    popup.hidden = false;
+    positionMentions();
+    revealActiveMention();
+  }
+
+  /** The caret's viewport point, found with a hidden copy of the textarea: the
+   *  field scrolls and wraps, so measuring the text is the only honest way. */
+  function caretPoint(field) {
+    const style = window.getComputedStyle(field);
+    const rect = field.getBoundingClientRect();
+    const mirror = document.createElement("div");
+    const copied = [
+      "fontFamily",
+      "fontSize",
+      "fontWeight",
+      "fontStyle",
+      "letterSpacing",
+      "lineHeight",
+      "textTransform",
+      "textIndent",
+      "wordSpacing",
+      "paddingTop",
+      "paddingRight",
+      "paddingBottom",
+      "paddingLeft",
+      "borderTopWidth",
+      "borderTopStyle",
+      "borderRightWidth",
+      "borderRightStyle",
+      "borderBottomWidth",
+      "borderBottomStyle",
+      "borderLeftWidth",
+      "borderLeftStyle"
+    ];
+    copied.forEach(function (name) {
+      mirror.style[name] = style[name];
+    });
+    mirror.style.position = "fixed";
+    mirror.style.left = rect.left + "px";
+    mirror.style.top = rect.top + "px";
+    mirror.style.width = rect.width + "px";
+    mirror.style.height = rect.height + "px";
+    mirror.style.boxSizing = "border-box";
+    mirror.style.whiteSpace = "pre-wrap";
+    mirror.style.overflowWrap = "break-word";
+    mirror.style.overflow = "hidden";
+    mirror.style.visibility = "hidden";
+    mirror.style.pointerEvents = "none";
+    mirror.textContent = field.value.slice(0, field.selectionStart);
+    const marker = document.createElement("span");
+    marker.textContent = "\u200b";
+    mirror.append(marker);
+    document.body.append(mirror);
+    mirror.scrollTop = field.scrollTop;
+    const point = marker.getBoundingClientRect();
+    const height = point.height || parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5;
+    mirror.remove();
+    return { x: point.left, y: point.top, height: height };
+  }
+
+  /** Pins the list to the caret, flipping above it at the window's bottom. The
+   *  popup is fixed so the scrolling `.detail__body` cannot clip it. */
+  function positionMentions() {
+    if (!state.mention || !dom.mentions) return;
+    const field = dom.fieldDetails;
+    const point = caretPoint(field);
+    const popup = dom.mentions;
+    const width = Math.min(Math.max(field.clientWidth, 240), 420);
+    popup.style.width = width + "px";
+    popup.hidden = false;
+    const height = popup.offsetHeight;
+    const left = Math.max(8, Math.min(point.x, window.innerWidth - width - 8));
+    let top = point.y + point.height + 4;
+    if (top + height > window.innerHeight - 8) {
+      top = point.y - height - 4;
+      if (top < 8) top = Math.max(8, window.innerHeight - height - 8);
+    }
+    popup.style.left = left + "px";
+    popup.style.top = top + "px";
+  }
+
+  function highlightActive() {
+    if (!dom.mentions) return;
+    const rows = dom.mentions.querySelectorAll(".mention");
+    rows.forEach(function (row, index) {
+      const active = index === state.activeMatch;
+      row.classList.toggle("is-active", active);
+      row.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    revealActiveMention();
+  }
+
+  function revealActiveMention() {
+    if (!dom.mentions || state.activeMatch < 0) return;
+    const active = dom.mentions.querySelector(".mention.is-active");
+    if (!active) return;
+    const top = active.offsetTop;
+    const bottom = top + active.offsetHeight;
+    if (top < dom.mentions.scrollTop) dom.mentions.scrollTop = top;
+    else if (bottom > dom.mentions.scrollTop + dom.mentions.clientHeight) {
+      dom.mentions.scrollTop = bottom - dom.mentions.clientHeight;
+    }
+  }
+
+  /** Inserts `@path` where the mention is, keeping any space that already
+   *  follows (and adding one otherwise) -- the Agents composer's contract. */
+  function chooseMention() {
+    const file = state.matches[state.activeMatch];
+    const mention = state.mention;
+    if (!file || !mention) return;
+    const text = dom.fieldDetails.value;
+    const after = text.slice(mention.end);
+    const glue = after.startsWith(" ") ? "" : " ";
+    const next = text.slice(0, mention.start) + "@" + file.path + glue + after;
+    dom.fieldDetails.value = next;
+    const caret = Math.min(mention.start + file.path.length + 2, next.length);
+    try {
+      dom.fieldDetails.setSelectionRange(caret, caret);
+    } catch (error) {
+      // A field that cannot select is still usable.
+    }
+    closeMention();
+    dom.fieldDetails.focus();
+    autosave();
+  }
+
+  function onDetailsInput(event) {
+    if (event.isComposing) return;
+    refreshMention();
+  }
+
+  function onDetailsKey(event) {
+    if (!state.mention) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (state.matches.length === 0) return;
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      state.activeMatch = (state.activeMatch + step + state.matches.length) % state.matches.length;
+      highlightActive();
+      return;
+    }
+    if (event.key === "Enter" || event.key === "Tab") {
+      if (state.matches.length === 0 || state.activeMatch < 0) return;
+      event.preventDefault();
+      chooseMention();
+      return;
+    }
+    if (event.key === "Escape") {
+      // The dialog closes on Escape: keep the popup's dismissal local.
+      event.preventDefault();
+      event.stopPropagation();
+      closeMention();
+    }
+  }
+
+  function onDetailsKeyUp(event) {
+    if (!state.mention) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End") {
+      refreshMention();
+    }
+  }
+
+  function onMentionsMouseDown(event) {
+    // Keep the textarea's focus (and its caret) while the list is clicked.
+    event.preventDefault();
+  }
+
+  function onMentionsClick(event) {
+    const row = event.target.closest(".mention");
+    if (!row) return;
+    const index = Number(row.dataset.index);
+    if (!Number.isInteger(index) || index < 0 || index >= state.matches.length) return;
+    state.activeMatch = index;
+    chooseMention();
+  }
+
+  function onMentionsHover(event) {
+    const row = event.target.closest(".mention");
+    if (!row) return;
+    const index = Number(row.dataset.index);
+    if (!Number.isInteger(index) || index === state.activeMatch) return;
+    state.activeMatch = index;
+    highlightActive();
   }
 
   /* --------------------------------------------------------------- toast */
@@ -583,7 +959,29 @@
     });
     dom.fieldTitle.addEventListener("blur", autosave);
     dom.fieldDetails.addEventListener("blur", autosave);
+    dom.fieldDetails.addEventListener("blur", closeMention);
     dom.fieldDetails.addEventListener("paste", onPaste);
+    dom.fieldDetails.addEventListener("input", onDetailsInput);
+    dom.fieldDetails.addEventListener("keydown", onDetailsKey);
+    dom.fieldDetails.addEventListener("keyup", onDetailsKeyUp);
+    if (dom.mentions) {
+      dom.mentions.addEventListener("mousedown", onMentionsMouseDown);
+      dom.mentions.addEventListener("click", onMentionsClick);
+      dom.mentions.addEventListener("mouseover", onMentionsHover);
+    }
+    const scroller = dom.fieldDetails.closest(".detail__body");
+    if (scroller) {
+      scroller.addEventListener(
+        "scroll",
+        function () {
+          if (state.mention) positionMentions();
+        },
+        { passive: true }
+      );
+    }
+    window.addEventListener("resize", function () {
+      if (state.mention) positionMentions();
+    });
     dom.fieldStatus.addEventListener("change", autosave);
     dom.fieldTime.addEventListener("change", autosave);
     // The platform closes the dialog on Escape; save the field being typed in first.
@@ -606,7 +1004,6 @@
     dom.detailsHint = document.getElementById("details-hint");
     dom.fieldStatus = document.getElementById("field-status");
     dom.fieldTime = document.getElementById("field-time");
-    dom.timeHint = document.getElementById("time-hint");
     dom.timeClear = document.getElementById("time-clear");
     dom.meta = document.getElementById("detail-meta");
     dom.source = document.getElementById("detail-source");
@@ -619,6 +1016,7 @@
     dom.deleteButton = document.getElementById("detail-delete");
     dom.auto = document.getElementById("detail-auto");
     dom.primary = document.getElementById("detail-primary");
+    dom.mentions = document.getElementById("mentions");
     dom.toasts = document.getElementById("toasts");
   }
 

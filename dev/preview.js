@@ -194,6 +194,11 @@
     error: null,
     conflicts: 1,
     project: "Acme Roadmap",
+    repo: "acme/api",
+    sources: [
+      { repo: "acme/api", label: "api" },
+      { repo: "acme/web", label: "web" }
+    ],
     login: "octocat"
   };
   tasks[0].external = {
@@ -267,14 +272,16 @@
         break;
       case "sync-now":
         // A pull the preview can show without a network: one issue joins the
-        // board, and the button reports what it did.
+        // board, and the button reports what it did. The repository menu's pick
+        // (when the page sends one) becomes the board's remembered source.
         emit({ op: "sync-start" });
+        if (typeof message.repo === "string" && message.repo) sync.repo = message.repo;
         seed("Newer issue from GitHub", "Pulled by the preview stub.", "todo", null);
         tasks[tasks.length - 1].external = {
           provider: "github",
-          repo: "acme/api",
+          repo: sync.repo || "acme/api",
           number: 77,
-          url: "https://github.com/acme/api/issues/77",
+          url: "https://github.com/" + (sync.repo || "acme/api") + "/issues/77",
           itemId: "PVTI_77",
           remoteUpdatedAt: Date.now(),
           remoteStatus: "Todo",
@@ -434,6 +441,33 @@
       }
       case "open-url":
         window.__opened = (window.__opened || []).concat(String(message.url || ""));
+        break;
+      case "files":
+        emit({
+          op: "files",
+          files: [
+            "Cargo.toml",
+            "README.md",
+            "README.zh-CN.md",
+            "docs/github-issue-sync.md",
+            "locales/en.json",
+            "locales/zh-CN.json",
+            "plugin.toml",
+            "scripts/build.ps1",
+            "src/dispatch.rs",
+            "src/github.rs",
+            "src/i18n.rs",
+            "src/lib.rs",
+            "src/model.rs",
+            "src/protocol.rs",
+            "web/app.js",
+            "web/detail.js",
+            "web/detail.html",
+            "web/dialog.css",
+            "web/style.css"
+          ],
+          truncated: false
+        });
         break;
       case "paste-image": {
         // A browser preview has no plugin to store the bytes; keep them in

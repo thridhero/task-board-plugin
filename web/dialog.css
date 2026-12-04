@@ -42,7 +42,7 @@ body.dialog-page {
 .detail__row {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
 }
 
@@ -108,4 +108,68 @@ body.dialog-page {
   left: 16px;
   right: 16px;
   bottom: 64px;
+}
+
+/* The details field's `@` completion. Fixed, because it is pinned to the
+   caret in viewport coordinates and the scrolling body must not clip it. */
+.mentions {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-raised);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+}
+
+.mention {
+  display: flex;
+  align-items: baseline;
+  gap: 1px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mention__dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+}
+
+.mention__name {
+  flex: 0 0 auto;
+  color: var(--text-strong);
+}
+
+.mention.is-active,
+.mention:hover {
+  background: var(--surface-hover);
+}
+
+.mention mark {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.mentions__note {
+  padding: 6px 8px;
+  color: var(--text-muted);
+  font-size: 11px;
 }

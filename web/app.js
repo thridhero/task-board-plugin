@@ -20,7 +20,8 @@
     plus: '<path d="M12 5v14M5 12h14"/>',
     search: '<circle cx="11" cy="11" r="7.5"/><path d="M16.4 16.4L21 21"/>',
     refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v4.5h-4.5"/>',
-    sync: '<path d="M12 3.5v10.5"/><path d="M8 10l4 4 4-4"/><path d="M4.5 16.5v2a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2"/>',
+    github: '<path fill="currentColor" stroke="none" d="M12 2C6.48 2 2 6.58 2 12.26c0 4.55 2.87 8.4 6.84 9.76.5.1.68-.22.68-.49 0-.24-.01-.87-.01-1.7-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.7 0 0 .84-.28 2.75 1.05.8-.23 1.65-.34 2.5-.34.85 0 1.7.11 2.5.34 1.91-1.33 2.75-1.05 2.75-1.05.55 1.4.2 2.44.1 2.7.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .27.18.59.69.49A10.28 10.28 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"/>',
+    chevron: '<path d="M6 9.5l6 6 6-6"/>',
     check: '<path d="M20 6.5L9.2 17.3l-4.9-4.9"/>',
     clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.2 1.9"/>',
     eye: '<path d="M3 12c2.5-4 5.5-6 9-6s6.5 2 9 6c-2.5 4-5.5 6-9 6s-6.5-2-9-6Z"/><circle cx="12" cy="12" r="2.6"/>',
@@ -38,7 +39,16 @@
     /* The project this board belongs to; `null` until its init arrives. */
     scope: null,
     ready: false,
-    sync: { connected: false, syncing: false, lastSuccessAt: null, error: null, conflicts: 0, project: null }
+    sync: {
+      connected: false,
+      syncing: false,
+      lastSuccessAt: null,
+      error: null,
+      conflicts: 0,
+      project: null,
+      repo: null,
+      sources: []
+    }
   };
 
   const dom = {};
@@ -176,6 +186,10 @@
         state.sync.error = String(message.message || "");
         renderSync();
         break;
+      case "sync-choose":
+        state.sync.sources = readSources(message.sources);
+        openSyncMenu();
+        break;
       case "toast":
         toast(message.message, message.level);
         break;
@@ -183,6 +197,20 @@
   }
 
   /* ---------------------------------------------------------------- sync */
+
+  function readSources(value) {
+    if (!Array.isArray(value)) return [];
+    return value
+      .filter(function (source) {
+        return source && typeof source.repo === "string" && source.repo;
+      })
+      .map(function (source) {
+        return {
+          repo: String(source.repo),
+          label: typeof source.label === "string" && source.label ? source.label : String(source.repo)
+        };
+      });
+  }
 
   function readSync(sync) {
     if (!sync || typeof sync !== "object") return;
@@ -192,6 +220,11 @@
     state.sync.error = typeof sync.error === "string" && sync.error ? sync.error : null;
     state.sync.conflicts = Number(sync.conflicts) || 0;
     state.sync.project = typeof sync.project === "string" && sync.project ? sync.project : null;
+    state.sync.repo = typeof sync.repo === "string" && sync.repo ? sync.repo : null;
+    state.sync.sources = readSources(sync.sources);
+    if (!dom.syncMenu || dom.syncMenu.hidden) return;
+    if (state.sync.sources.length > 1) renderSyncMenu();
+    else closeSyncMenu(false);
   }
 
   function renderSync() {
@@ -202,6 +235,10 @@
     dom.syncButton.disabled = sync.syncing;
     dom.syncButton.classList.toggle("is-syncing", sync.syncing);
     dom.syncButton.dataset.conflict = sync.conflicts > 0 ? "true" : "false";
+    if (dom.syncSource) {
+      dom.syncSource.hidden = sync.sources.length <= 1;
+      dom.syncSource.disabled = sync.syncing;
+    }
     let label;
     if (sync.syncing) {
       label = sync.pages ? t("ui.sync.busy") + " · " + sync.pages : t("ui.sync.busy");
@@ -209,7 +246,8 @@
       label = t("ui.sync.connect");
     } else {
       label = t("ui.sync.pull");
-      if (sync.project) label += " · " + sync.project;
+      const source = sync.project || sync.repo;
+      if (source) label += " · " + source;
       label += sync.lastSuccessAt
         ? " · " + fmt("ui.sync.last", { time: formatStamp(sync.lastSuccessAt) })
         : " · " + t("ui.sync.never");
@@ -222,6 +260,133 @@
   /** The time a pull lands at: the hour and minute, not a date nobody needs. */
   function formatStamp(ms) {
     return timeFormat({ hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ms));
+  }
+
+  /* ------------------------------------------------------- sync source menu */
+
+  function openSyncMenu() {
+    if (!dom.syncMenu || !dom.syncButton) return;
+    closeMenu(false);
+    renderSyncMenu();
+    dom.syncMenu.hidden = false;
+    positionSyncMenu();
+    const first = dom.syncMenu.querySelector(".card-menu__item, .sync-menu__input");
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function closeSyncMenu(returnFocus) {
+    if (!dom.syncMenu) return;
+    const wasOpen = !dom.syncMenu.hidden;
+    dom.syncMenu.hidden = true;
+    dom.syncMenu.innerHTML = "";
+    if (wasOpen && returnFocus && dom.syncButton) dom.syncButton.focus();
+  }
+
+  /** Draws the list of repositories plus the free-form entry that covers an
+   * attached project the IDE does not expose a remote for. */
+  function renderSyncMenu() {
+    if (!dom.syncMenu) return;
+    dom.syncMenu.innerHTML = "";
+    dom.syncMenu.setAttribute("aria-label", t("ui.sync.choose"));
+
+    const title = document.createElement("div");
+    title.className = "sync-menu__title";
+    title.textContent = t("ui.sync.choose");
+    dom.syncMenu.appendChild(title);
+
+    const hint = document.createElement("div");
+    hint.className = "sync-menu__hint";
+    hint.textContent = t("ui.sync.chooseHint");
+    dom.syncMenu.appendChild(hint);
+
+    state.sync.sources.forEach(function (source) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "card-menu__item sync-menu__item";
+      row.setAttribute("role", "menuitem");
+      row.dataset.repo = source.repo;
+      row.setAttribute("aria-current", state.sync.repo === source.repo ? "true" : "false");
+
+      const check = document.createElement("span");
+      check.className = "sync-menu__check";
+      check.innerHTML = state.sync.repo === source.repo ? icon("check") : "";
+      row.appendChild(check);
+
+      const text = document.createElement("span");
+      text.className = "sync-menu__text";
+      const label = document.createElement("span");
+      label.className = "sync-menu__label";
+      label.textContent = source.label;
+      const repo = document.createElement("span");
+      repo.className = "sync-menu__repo";
+      repo.textContent = source.repo;
+      text.appendChild(label);
+      text.appendChild(repo);
+      row.appendChild(text);
+
+      row.addEventListener("click", function () {
+        chooseSyncSource(source.repo);
+      });
+      dom.syncMenu.appendChild(row);
+    });
+
+    const sep = document.createElement("div");
+    sep.className = "card-menu__sep";
+    sep.setAttribute("aria-hidden", "true");
+    dom.syncMenu.appendChild(sep);
+
+    const manual = document.createElement("div");
+    manual.className = "sync-menu__manual";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "sync-menu__input";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = t("ui.sync.manualHint");
+    input.setAttribute("aria-label", t("ui.sync.manualHint"));
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "sync-menu__go";
+    go.textContent = t("ui.sync.manualGo");
+    const pull = function () {
+      chooseSyncSource(input.value);
+    };
+    go.addEventListener("click", pull);
+    input.addEventListener("keydown", function (event) {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      pull();
+    });
+    manual.appendChild(input);
+    manual.appendChild(go);
+    dom.syncMenu.appendChild(manual);
+  }
+
+  function chooseSyncSource(repo) {
+    const text = String(repo || "").trim();
+    if (!text) return;
+    closeSyncMenu(true);
+    post({ op: "sync-now", repo: text });
+  }
+
+  function positionSyncMenu() {
+    if (!dom.syncMenu || !dom.syncButton) return;
+    const rect = dom.syncButton.getBoundingClientRect();
+    const width = dom.syncMenu.offsetWidth;
+    const height = dom.syncMenu.offsetHeight;
+    let left = Math.min(rect.right - width, window.innerWidth - width - 8);
+    left = Math.max(8, left);
+    let top = rect.bottom + 4;
+    if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 4);
+    dom.syncMenu.style.left = left + "px";
+    dom.syncMenu.style.top = top + "px";
+  }
+
+  function syncMenuFocusables() {
+    if (!dom.syncMenu) return [];
+    return Array.prototype.slice.call(
+      dom.syncMenu.querySelectorAll(".card-menu__item, .sync-menu__input, .sync-menu__go")
+    );
   }
 
   /* ------------------------------------------------------------- strings */
@@ -237,6 +402,11 @@
     dom.refreshButton.title = t("ui.refresh");
     dom.clearButton.setAttribute("aria-label", t("ui.clearDone"));
     dom.clearButton.title = t("ui.clearDone");
+    if (dom.syncSource) {
+      dom.syncSource.setAttribute("aria-label", t("ui.sync.source"));
+      dom.syncSource.title = t("ui.sync.source");
+    }
+    if (dom.syncMenu && !dom.syncMenu.hidden) renderSyncMenu();
     dom.cardMenu.setAttribute("aria-label", t("ui.menu.label"));
     dom.menuDetailsText.textContent = t("ui.menu.details");
     dom.menuEditText.textContent = t("ui.menu.edit");
@@ -934,7 +1104,37 @@
     });
     dom.syncButton.addEventListener("click", function () {
       if (dom.syncButton.disabled) return;
-      post({ op: state.sync.connected ? "sync-now" : "connect" });
+      if (!state.sync.connected) {
+        post({ op: "connect" });
+        return;
+      }
+      if (!state.sync.repo && state.sync.sources.length > 1) {
+        openSyncMenu();
+        return;
+      }
+      post(state.sync.repo ? { op: "sync-now", repo: state.sync.repo } : { op: "sync-now" });
+    });
+    if (dom.syncSource) {
+      dom.syncSource.addEventListener("click", function () {
+        if (dom.syncSource.disabled) return;
+        openSyncMenu();
+      });
+    }
+    dom.syncMenu.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeSyncMenu(true);
+        return;
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      if (event.target && event.target.classList && event.target.classList.contains("sync-menu__input")) return;
+      const items = syncMenuFocusables();
+      if (!items.length) return;
+      event.preventDefault();
+      const index = items.indexOf(document.activeElement);
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const next = index < 0 ? 0 : (index + step + items.length) % items.length;
+      items[next].focus();
     });
     dom.clearButton.addEventListener("click", function () {
       post({ op: "clear-done" });
@@ -1041,23 +1241,32 @@
     document.addEventListener(
       "pointerdown",
       function (event) {
-        if (dom.cardMenu.hidden) return;
-        if (event.target.closest("#card-menu")) return;
-        closeMenu(false);
+        if (!dom.cardMenu.hidden && !event.target.closest("#card-menu")) closeMenu(false);
+        if (
+          !dom.syncMenu.hidden &&
+          !event.target.closest("#sync-menu") &&
+          !event.target.closest("#sync") &&
+          !event.target.closest("#sync-source")
+        ) {
+          closeSyncMenu(false);
+        }
       },
       true
     );
     window.addEventListener("blur", function () {
       closeMenu(false);
+      closeSyncMenu(false);
       if (drag) finishDrag();
     });
     window.addEventListener("resize", function () {
       closeMenu(false);
+      closeSyncMenu(false);
     });
     dom.columns.addEventListener(
       "scroll",
       function () {
         closeMenu(false);
+        closeSyncMenu(false);
       },
       true
     );
@@ -1083,6 +1292,8 @@
     dom.counts = document.getElementById("counts");
     dom.clearButton = document.getElementById("clear");
     dom.syncButton = document.getElementById("sync");
+    dom.syncSource = document.getElementById("sync-source");
+    dom.syncMenu = document.getElementById("sync-menu");
     dom.refreshButton = document.getElementById("refresh");
     dom.columns = document.getElementById("columns");
     dom.empty = document.getElementById("empty");

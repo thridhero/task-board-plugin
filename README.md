@@ -13,7 +13,7 @@ A local task board living in an OpenIDEA tool window: every card has a **title /
 
 | File | Content |
 | --- | --- |
-| `screenshots/board-narrow-dark-zh.png` | Narrow right tool window (stacked groups) |
+| `screenshots/board-narrow-dark-zh.png` | Narrow tool window (stacked groups) |
 | `screenshots/board-wide-light-zh.png` | Widened three-column board (light theme) |
 | `screenshots/board-wide-dark-en.png` | English catalog |
 | `screenshots/board-empty-dark-zh.png` | Empty board |
@@ -24,17 +24,18 @@ A local task board living in an OpenIDEA tool window: every card has a **title /
 
 ## Features
 
-- **Placement**: the tool window is declared in the **bottom section of the right dock** (`secondary = true`), i.e. the bottom-right corner of the workspace; once you drag it elsewhere, the IDE remembers your layout.
-- **Entry points**: a board icon button in the main toolbar (`mainToolbar` menu), and a permanent `N tasks · M due` item in the bottom-right status bar; the first activation also shows a one-time hint with an **Open the board** button. `Task Board: Open` in Find Action works too.
+- **Placement**: the tool window is declared in the **bottom dock** (`location = "bottom"`), so its button sits in the lower group of the left tool window bar — the bottom-left corner — and the board opens across the bottom of the workspace. Once you drag the button elsewhere, the IDE remembers your layout.
+- **Entry points**: the board icon button in the lower-left tool window bar (a view button, so it no longer takes a main-toolbar slot), and a permanent `N tasks · M due` item in the bottom-right status bar; the first activation also shows a one-time hint with an **Open the board** button. `Task Board: Open` in Find Action works too.
 - **Board**: three columns, `Todo / Doing / Done`. A narrow sidebar (< 640px) automatically switches to stacked groups so cards are never squeezed into a single line.
 - **Cards**: title (up to two lines), details preview, execution time, due badge, sent badge. The color of the thin rail on the left shows the status and turns into a warning color when the task is due.
 - **Card context menu**: right-click a card (or `Shift+F10` from the keyboard) to open the board's own menu — **View details / Edit / Send to Agent / Delete** — instead of the browser's native context menu; the area outside a card still keeps the system menu. The menu hugs the pointer and flips at the window edge; `Esc` closes it, `↑`/`↓` move the selection. Delete opens the board's own **confirmation dialog**: it names the card to delete, focuses **Cancel** by default, and `Esc` or clicking the scrim cancels. A successful send marks the card **Sent**, just like the details window does.
 - **Details live in a separate window**: clicking a card (or pressing Enter, or using **View details** in the context menu) **pops a dialog** out of the board (`contributes.dialogs`, API 1.18) — with the IDE's own title bar, close button, `Esc` and resize grip, 720×620 by default, resizable, with position and size remembered by the platform. **Edit** in the menu opens the same form, but the details field starts in editable mode. Title, details, status and execution time **save as you change them**; there is no Save button. Details support **Markdown** (see below).
 - **Paste screenshots**: press `Ctrl+V` in the details field to paste an image (a screenshot, a copied image), which is scaled to 1600px, stored in the plugin's private directory and shown in the preview immediately; when sending to the Agent, the image's **file path** is handed over. Up to 4 per task, ≤ 300 KB each (see below).
+- **Reference project files**: type `@` in the details field to open a searchable list of the project's files; keep typing to filter, `↑`/`↓` to move, `Enter`/`Tab` to insert `@relative/path ` (the same reference the Agents composer uses), `Esc` to dismiss. The list is fetched once per dialog and filtered in the page.
 - **Drag and drop**: drag cards within and between the `Todo / Doing / Done` columns to change status and order (all three columns are drop targets, and reordering works inside a column too). While dragging, the source card becomes a dashed placeholder and the lifted card gets a shadow and a slight tilt; as the pointer enters a target column the whole column is highlighted with a dashed frame, and a snap line shows between which two cards it will land; on release the card settles into place, the position is written to the board data, and it survives a plugin restart. You can also change status from the dialog (keyboard reachable; the card is appended to the end of the new column).
 - **Execution time**: at any time, the plugin reminds you when it is due (see below).
 - **Send to Agent**: click **Send to Agent** in the card context menu or the details window to hand `title + blank line + details` to the IDE's `agents.newTask`, which creates a **prefilled** new task in the Agent panel for you to confirm and send.
-- **Search / refresh / clear done / pull from GitHub**: the input field and icon buttons on the toolbar; the cloud button pulls from GitHub (see below).
+- **Search / refresh / clear done / pull from GitHub**: the input field and icon buttons on the toolbar; the cloud button pulls from GitHub and the check-mark button beside it chooses which repository (see below).
 - **Status bar**: a permanent `N tasks · M due` in the bottom-right corner; click it to open the board.
 - **Fully localized**: view titles, commands, dialog titles, notification buttons, the status bar and all page copy come from `locales/<tag>.json`; page copy is rendered from the dictionary the plugin sends down. After switching the IDE language, the change takes effect at the latest on the next check (≤ 60 seconds) or the next action — no need to reopen the board or the dialog.
 
@@ -49,23 +50,24 @@ They appear in Find Action (`Ctrl+Shift+A`) under the `Task Board` category and 
 | `Task Board: Send to Agent` | Sends the given task (used by the notification button) |
 | `Task Board: Snooze 10 Minutes` | Moves the given task 10 minutes ahead |
 | `Task Board: Snooze All Due` | Moves every currently due task 10 minutes ahead |
-| `Task Board: Pull GitHub Issues` | Pulls the issues of a GitHub project once (the cloud button on the toolbar is this command) |
-| `Task Board: Connect GitHub` | Asks for a GitHub token and stores it in the secret store |
-| `Task Board: Disconnect GitHub` | Deletes the token; the cards stay on the board, they just stop syncing |
+| `Task Board: Pull GitHub Issues` | Pulls a Projects v2 board or repository issues once (the cloud button on the toolbar is this command) |
+| `Task Board: Connect GitHub` | Checks the token stored under **Settings › Plugins › Task Board › Secrets** and records the GitHub login |
+| `Task Board: Disconnect GitHub` | Deletes the stored token; the cards stay on the board, they just stop syncing |
 
 ## Pulling from GitHub
 
 The cloud button on the right of the toolbar **pulls once per click**; there is no background polling.
 
-- **Connecting**: the first click (when there is no token yet) opens an input box asking for a GitHub token that can read the project: a classic PAT needs `read:project` + `repo`, a fine-grained one needs Repository › Issues: Read and Organization › Projects: Read. The token goes into the IDE's secret store (`secrets`) — **never into the board storage, never into logs**; the IDE substitutes `{{secret:github_token}}` in the request header, so the plugin itself never sees it.
-- **Project**: fill in `sync.project` under **Settings › Plugins › Task Board** — a project link (`https://github.com/orgs/ACME/projects/12`) or `ACME/12`. `sync.repos` limits the repositories with a comma-separated list (`ACME/api, ACME/web`); leave it empty to take everything in the project.
-- **Columns**: driven by the project's `Status` single-select — `Todo`/`Backlog` → Todo, `In Progress`/`In review` → Doing, `Done` → Done; option names are compared ignoring case and extra spaces. When Status is empty the issue's own state is used instead: `CLOSED` → Done, `OPEN` → Todo. Unrecognized option names fall back to Todo.
-- **Issues only**: pull requests, draft issues and archived items are skipped.
+- **Connecting**: the token is a **declared secret**, set under **Settings › Plugins › Task Board › Secrets** (the same settings page as the source fields; the field shows *Stored* / *Not set* and can be replaced or removed). A classic PAT needs the `repo` scope (add `read:project` only when pulling a Projects v2 board); a fine-grained token needs Repository › Issues: Read (add Organization › Projects: Read only for a project board). The value goes to the **system credential store** (Windows Credential Manager, macOS Keychain or Linux Secret Service) — **never into `settings.json`, the board file or logs**; the IDE substitutes `{{secret:github_token}}` in the request header, so the plugin itself never sees it. **Connect GitHub** (and the first click) only verifies whose token it is; without a token the button tells you where it goes. The secret belongs to the IDE user, not to a project: one token serves every project.
+- **Source**: leave `sync.project` empty and a pull follows the **issues of the open GitHub repository** (read from its `origin`, e.g. the repository's `/issues` page); `sync.repos` can list several `owner/repo` entries (or repository URLs) to pull instead. Fill `sync.project` with a Projects v2 board URL or `owner/number` to pull that **board** instead; a repository URL or `owner/repo` there pulls that repository's issues. Git only names the repository, not a project number; a board that is not linked to the repository must always be set explicitly.
+- **Several projects open**: the board asks once which project to follow when more than one GitHub repository is visible (the current project, the other open projects, folders attached to them, and anything named under **Repositories**). The choice is remembered **per board**, so a later click never silently pulls another project's issues; the small check-mark button beside the cloud reopens the menu. A checkout the IDE does not expose can be entered as `owner/repo` or a repository URL in the menu.
+- **Columns**: a Projects v2 board uses its `Status` single-select — `Todo`/`Backlog` → Todo, `In Progress`/`In review` → Doing, `Done` → Done; option names are compared ignoring case and extra spaces. Repository issues use the issue state: `CLOSED` → Done, `OPEN` → Todo, and an open issue carrying an `In Progress`/`Doing`/`In review` label → Doing.
+- **Issues only**: repository issues exclude pull requests by construction; for a project board, pull requests, draft issues and archived items are skipped.
 - **Your changes are never overwritten**: the plugin remembers a fingerprint of every card as of its last sync. If you changed the title/details/column and GitHub changed the **content** of the same issue, the card is marked **Changed on both sides**, the content stays **your version**, and the details offer two buttons: **Keep mine / Take GitHub's**. After **Keep mine**, the next GitHub change to that issue **asks again** instead of quietly overwriting your words; only **Take GitHub's** unlocks it. Metadata-only changes such as labels never create a conflict.
 - **Deleted cards do not come back**: a local delete leaves a tombstone; the issue is imported again only after GitHub updates it (reopens it, changes its title…).
-- **Cards moved out of the project stay on the board**, marked **No longer in the project**, and stop syncing instead of disappearing.
-- **Quota and limits**: one click reads at most 10 pages of 100 items; a project with more than 1000 items is rejected outright with a hint to narrow it down; a single request times out after 10 seconds. The GraphQL quota is 5000 points per hour, and one click usually spends only a few.
-- An expired token, a project the token cannot see (GitHub returns 404 for those), or rate limiting each produce a readable sentence in the button's hint; the board data is never touched.
+- **Cards whose issue leaves the source stay on the board**, marked **No longer in the project**, and stop syncing instead of disappearing; a closed issue is not "missing", it moves to **Done**.
+- **Quota and limits**: one repository reads at most 10 pages of 100 issues; a source with more than 1000 items is rejected outright with a hint to narrow it down; a single request times out after 10 seconds. The GraphQL quota is 5000 points per hour, and one click usually spends only a few.
+- An expired token, a source the token cannot see, or rate limiting each produce a readable sentence in the button's hint; the board data is never touched.
 
 ## Markdown in details
 
@@ -94,7 +96,7 @@ Press `Ctrl+V` in the details field to paste an image (a system screenshot, a co
 
 ## Why details open in a separate window
 
-The board is a **right-side tool window**, usually only about 380px wide, where a form would be squeezed into a single column. So the details form lives in the IDE's own dialog (`[[contributes.dialogs]]`, API 1.18):
+The board is a **bottom tool window**, usually only about 380px tall, where a form would be squeezed into a single row. So the details form lives in the IDE's own dialog (`[[contributes.dialogs]]`, API 1.18):
 
 - The platform provides the title bar (the title comes from the dictionary — "Task Details" in English), the close button, `Esc`, and the resize grip in the bottom-right corner; 720×620 by default, resizable up to 1600×1200, and the platform remembers the size you last gave it.
 - The plugin opens it with `host::reveal_view("detail")`; revealing an already-open dialog only brings it to the front, so the plugin first **pushes the new task to the open page** — clicking another card simply switches the content.
@@ -119,7 +121,7 @@ The board is a **right-side tool window**, usually only about 380px wide, where 
 - Windows without an open project still use plugin storage (`storage`, key `board`). The first time the board is opened in a project after upgrading, the old global board is **imported into that project and the global copy is deleted**; from then on the project file is authoritative, and other projects start with an empty board.
 - Screenshots still live in the plugin's private directory (`host::fs::plugin_dir()`, named `shot-<task id>-<time>.png`), surviving restarts and updates, but **removed when the plugin is uninstalled**; the board file only holds compact `open-task:` references, and a lost image shows **Screenshot unavailable**.
 - Permissions: `storage`, `project.read` and `project.write` are **required** (`project.write` is **high-risk**: it lets the plugin create/replace files inside the project); `ide.commands`, `secrets`, `vcs.read` and `net:api.github.com` are **optional**. Without `ide.commands` the board works as usual and only the send button asks you to grant it under **Settings › Plugins**; without `net:api.github.com` or `secrets` the GitHub button names the missing grant instead of retrying in a loop.
-- The token lives in the IDE's secret store (`secrets`); the board file only holds repository names, issue numbers and the project name.
+- The token lives in the **system credential store** through the declared secret; `settings.json` and the board file never hold it — the board file only holds repository names, issue numbers and the source name. It survives restarts and plugin updates, and uninstalling the plugin removes it.
 - Without an open project, sending is impossible (agent tasks belong to a project); the plugin says so explicitly and never marks the task as sent. Without a project the board uses the global copy and does not follow project switches.
 - Multiple windows: each window's page holds its own snapshot; every action re-reads the store, so writes are consistent, but another window's view needs the **Refresh** button or a reopened board to catch up. For a remote project the plugin runs on the server and its storage lives there too.
 
@@ -150,7 +152,7 @@ scripts\build.ps1 -SkipTest
 
 - Toolchain: `cargo +1.96.0`. The default `stable` on this machine is 1.81, which has neither `wasm32-wasip2` nor `edition 2024`.
 - Dependencies: the SDK comes from OpenIDEA tag `v0.1.55` (plugin API 1.18, matching the local OpenIDEA 0.1.56). The first build needs cargo to reach that repository; afterwards the local cache is used (the script defaults to `--offline`). Without a cache or without network, pass `-SdkPath <sdk dir>`: the script copies the package into a temporary directory and builds against the local SDK, without modifying the repository's `Cargo.toml`.
-- Tests: `cargo +1.96.0 test` (98 cases, including MockHost behavior tests: opening/switching the dialog, view/edit/send/delete from the card menu, no data bleeding after close, Markdown links only allowing http(s), screenshots landing in the private directory and read back in the preview, non-images/oversized/over-quota rejected, text sent to the Agent turned into file paths; on the GitHub side `MockHost::on_fetch` stubs out the whole GraphQL layer: pagination, idempotency, local changes not overwritten, asking again after "Keep mine", tombstones, items moved out of the project, 401/403/429/404, more than 1000 items rejected, settings taking effect on the next click; it also checks that every `ui.*` key used by the two pages has a translation in the Chinese catalog, that the catalog has no unused `ui.*` keys, and that the manifest declares every command, capability and setting the code references). On the page side there is `node dev\markdown-test.mjs` (38 rendering/escaping/screenshot-reference checks) and `scripts\interact.ps1` (full interaction runs for both pages in a real browser, including the context menu, simulated paste and conflict handling).
+- Tests: `cargo +1.96.0 test` (125 cases, including MockHost behavior tests: opening/switching the dialog, view/edit/send/delete from the card menu, no data bleeding after close, Markdown links only allowing http(s), screenshots landing in the private directory and read back in the preview, non-images/oversized/over-quota rejected, text sent to the Agent turned into file paths; on the GitHub side `MockHost::on_fetch` stubs out the whole GraphQL layer: pagination, idempotency, local changes not overwritten, asking again after "Keep mine", tombstones, items moved out of the project, 401/403/429/404, more than 1000 items rejected, settings taking effect on the next click, repository-issue pulls (state/label columns, multi-repo `sync.repos`, a picked repository replacing the settings list, a repository URL pasted into the project field, closed issues not detached, cap, missing repository) and Projects v2 pulls; it also checks that every `ui.*` key used by the two pages has a translation in the Chinese catalog, that the catalog has no unused `ui.*` keys, and that the manifest declares every command, capability and setting the code references). On the page side there is `node dev\markdown-test.mjs` (38 rendering/escaping/screenshot-reference checks) and `scripts\interact.ps1` (full interaction runs for both pages in a real browser, including the context menu, simulated paste and conflict handling).
 
 ## Pages and dev scripts
 
@@ -160,7 +162,7 @@ Between plugin code and web pages there are only JSON messages (`openidea.postMe
 | --- | --- |
 | `scripts/preview.ps1` | Renders both pages with `dev/preview.js` (a stub replacing the IDE bridge) and screenshots them at real viewport sizes into `screenshots/` over the DevTools protocol |
 | `scripts/probe.ps1 -Page board\|detail` | Measures a page: column widths, overflow, on-screen copy, theme colors, Markdown block count in the dialog; with `-Menu` it first opens the card context menu and also reports the menu position and copy. Useful for acceptance when you cannot look at the images |
-| `scripts/interact.ps1 -Page board\|detail` | Runs interactions in a real browser: board (new task, clicking a card opens the dialog, **the context menu's details/edit/send/delete confirmation/keyboard Shift+F10**, drag to change status and reorder within a column, filtering, clearing done, **pulling from GitHub**) and dialog (changing status, ticking checkboxes, clicking links, **simulated screenshot paste**, **conflict handling**, saving before Esc, sending, two-click delete, new task) |
+| `scripts/interact.ps1 -Page board\|detail` | Runs interactions in a real browser: board (new task, clicking a card opens the dialog, **the context menu's details/edit/send/delete confirmation/keyboard Shift+F10**, drag to change status and reorder within a column, filtering, clearing done, **the repository menu and pulling from GitHub**) and dialog (changing status, ticking checkboxes, clicking links, **simulated screenshot paste**, **conflict handling**, saving before Esc, sending, two-click delete, new task) |
 | `node dev\markdown-test.mjs` | Checks the Markdown renderer without a browser: every syntax, `<script>` escaping, links only for http(s), checkbox write-back, screenshot references only for names the plugin provided |
 | `node dev\layout.mjs` | Connects to the preview page and prints the actual coordinates of every element (title, preview area, footer buttons…), layout evidence beyond the screenshots |
 
@@ -170,13 +172,13 @@ These scripts are for development only and are not part of the plugin package (`
 
 ```
 open-task/
-├─ plugin.toml            manifest: views, dialogs, commands, status bar, capabilities, settings, activation
+├─ plugin.toml            manifest: views, dialogs, commands, status bar, capabilities, settings, secrets, activation
 ├─ settings.json          schema of the settings page: sync.project / sync.repos
 ├─ Cargo.toml             component crate (SDK tag v0.1.55, edition 2024)
 ├─ src/
 │  ├─ lib.rs              plugin implementation: commands, scheduling, board/dialog messages, status bar, screenshot paste, sync entry
 │  ├─ model.rs            Task/Status/Board: validation, due check, limits, ids, foreign keys, tombstones, fingerprints
-│  ├─ github.rs           Projects v2 pull: project parsing, GraphQL, column mapping, merge and conflict
+│  ├─ github.rs           GitHub pull: repository issues and Projects v2, GraphQL, column mapping, merge and conflict
 │  ├─ store.rs            storage reads/writes and corruption recovery
 │  ├─ i18n.rs             catalogs, language resolution, page dictionary
 │  ├─ protocol.rs         JSON between the two pages and the code
@@ -194,7 +196,7 @@ open-task/
 
 ## Limitations
 
-- **The plugin cannot "expand" a tool window for you by default**: whether a tool window is open is up to the user, the plugin's `reveal_view` needs a window context, and startup activation has no window; the manifest has no "open by default" field either. So: after you open it once the IDE remembers it and it opens in the bottom-right corner on the next start; until then open it from the main toolbar button, the status bar item or the notification button.
+- **The plugin cannot "expand" a tool window for you by default**: whether a tool window is open is up to the user, the plugin's `reveal_view` needs a window context, and startup activation has no window; the manifest has no "open by default" field either. So: after you open it once the IDE remembers it and it opens at the bottom on the next start; until then open it from the lower-left tool window button, the status bar item or the notification button.
 - **The details dialog also needs a window context once**: clicking a card, a command or a notification button all have a window, so they can all open it; but the plugin cannot conjure the dialog up out of nowhere when there is no window at all.
 - Reminders are accurate to 1 minute (the platform's lower bound), and they can only "notify + one-click send"; they cannot start the Agent unattended.
 - Sending relies on the IDE action `agents.newTask` (prefill), and you confirm and send it in the Agent panel; it only accepts text, so screenshots are handed to the Agent as **file paths** — an attachment-shaped platform channel does not exist yet.

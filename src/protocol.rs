@@ -93,8 +93,11 @@ pub enum PageMessage {
     OpenUrl(String),
     /// A screenshot was pasted into the details field: a `data:` URL to keep.
     PasteImage(String),
-    /// The toolbar's GitHub button was pressed.
-    SyncNow,
+    /// The details field's `@` completion: list the project's files.
+    Files,
+    /// The toolbar's GitHub button was pressed. `repo` is the source picked
+    /// from the sync-source menu, when the page sent one.
+    SyncNow { repo: Option<String> },
     /// The button while no token is stored: ask for one.
     Connect,
     /// The dialog settled a conflict: `take` is `remote` or `local`.
@@ -143,7 +146,10 @@ pub fn parse(text: &str) -> Result<PageMessage, Error> {
         "paste-image" => ImagePaste::deserialize(value)
             .map(|paste| PageMessage::PasteImage(paste.data_url))
             .map_err(|error| invalid("paste-image", error)),
-        "sync-now" => Ok(PageMessage::SyncNow),
+        "files" => Ok(PageMessage::Files),
+        "sync-now" => Ok(PageMessage::SyncNow {
+            repo: value.get("repo").and_then(serde_json::Value::as_str).map(str::to_owned),
+        }),
         "connect" => Ok(PageMessage::Connect),
         "resolve-conflict" => ConflictRequest::deserialize(value)
             .map(|request| PageMessage::ResolveConflict { id: request.id, take: request.take })
@@ -153,8 +159,9 @@ pub fn parse(text: &str) -> Result<PageMessage, Error> {
 }
 
 /// What the page needs to draw the GitHub button: whether a token is stored,
-/// whether a run is in flight, and the last outcome.
-pub fn sync_state(board: &Board, connected: bool, syncing: bool) -> serde_json::Value {
+/// whether a run is in flight, the last outcome, and the repositories the
+/// sync-source menu can offer.
+pub fn sync_state(board: &Board, connected: bool, syncing: bool, sources: &[crate::github::SyncSource]) -> serde_json::Value {
     json!({
         "connected": connected,
         "syncing": syncing,
@@ -162,6 +169,8 @@ pub fn sync_state(board: &Board, connected: bool, syncing: bool) -> serde_json::
         "error": board.sync.last_error,
         "conflicts": board.conflict_count(),
         "project": board.sync.config.project_title,
+        "repo": board.sync.config.repo,
+        "sources": sources,
     })
 }
 
@@ -191,6 +200,7 @@ pub fn init(
     board: &Board,
     now: i64,
     connected: bool,
+    sources: &[crate::github::SyncSource],
     scope: &str,
     nonce: Option<&str>,
 ) -> String {
@@ -201,20 +211,20 @@ pub fn init(
             "strings": strings,
             "tasks": board.tasks,
             "now": now,
-            "sync": sync_state(board, connected, false),
+            "sync": sync_state(board, connected, false, sources),
         }),
         scope,
         nonce,
     )
 }
 
-pub fn state(board: &Board, now: i64, connected: bool, scope: &str) -> String {
+pub fn state(board: &Board, now: i64, connected: bool, sources: &[crate::github::SyncSource], scope: &str) -> String {
     emit(
         json!({
             "op": "state",
             "tasks": board.tasks,
             "now": now,
-            "sync": sync_state(board, connected, false),
+            "sync": sync_state(board, connected, false, sources),
         }),
         scope,
     )
@@ -222,6 +232,12 @@ pub fn state(board: &Board, now: i64, connected: bool, scope: &str) -> String {
 
 pub fn sync_start(scope: &str) -> String {
     emit(json!({"op": "sync-start"}), scope)
+}
+
+/// Asks the page to show the sync-source menu: the board has several possible
+/// GitHub repositories and no choice on record yet.
+pub fn sync_choose(sources: &[crate::github::SyncSource], scope: &str) -> String {
+    emit(json!({"op": "sync-choose", "sources": sources}), scope)
 }
 
 pub fn sync_progress(page: u32, scope: &str) -> String {
@@ -295,6 +311,13 @@ pub fn image(reference: &str, data_url: &str, scope: &str) -> String {
 /// once (the preview must not wait for a reload of the form).
 pub fn image_added(reference: &str, data_url: &str, scope: &str) -> String {
     emit(json!({"op": "image-added", "ref": reference, "dataUrl": data_url}), scope)
+}
+
+/// The project's files for the details field's `@` completion. Paths are
+/// project-relative and `/`-separated, so the page inserts what an agent reads;
+/// `truncated` says the list stopped at the plugin's cap.
+pub fn files(paths: &[String], truncated: bool, scope: &str) -> String {
+    emit(json!({"op": "files", "files": paths, "truncated": truncated}), scope)
 }
 
 #[cfg(test)]
@@ -377,8 +400,16 @@ mod tests {
             parse(r#"{"op":"paste-image","dataUrl":"data:image/png;base64,AAAA"}"#).unwrap(),
             PageMessage::PasteImage(data) if data == "data:image/png;base64,AAAA"
         ));
-        assert!(matches!(parse(r#"{"op":"sync-now"}"#).unwrap(), PageMessage::SyncNow));
+        assert!(matches!(
+            parse(r#"{"op":"sync-now"}"#).unwrap(),
+            PageMessage::SyncNow { repo: None }
+        ));
+        assert!(matches!(
+            parse(r#"{"op":"sync-now","repo":"acme/api"}"#).unwrap(),
+            PageMessage::SyncNow { repo: Some(repo) } if repo == "acme/api"
+        ));
         assert!(matches!(parse(r#"{"op":"connect"}"#).unwrap(), PageMessage::Connect));
+        assert!(matches!(parse(r#"{"op":"files"}"#).unwrap(), PageMessage::Files));
         let PageMessage::ResolveConflict { id, take } =
             parse(r#"{"op":"resolve-conflict","id":"7","take":"remote"}"#).unwrap()
         else {
@@ -400,12 +431,18 @@ mod tests {
     fn the_outgoing_messages_carry_the_page_names() {
         let mut board = Board::new();
         board.tasks.push(task());
-        let message = state(&board, 42, true, "/project");
+        let message = state(&board, 42, true, &[], "/project");
         assert!(message.contains(r#""op":"state""#), "{message}");
         assert!(message.contains(r#""now":42"#), "{message}");
         assert!(message.contains(r#""executeAt":2"#), "{message}");
         assert!(message.contains(r#""connected":true"#), "{message}");
         assert!(message.contains(r#""scope":"/project""#), "{message}");
+        let sources = [crate::github::SyncSource { repo: "acme/api".into(), label: "api".into() }];
+        board.sync.config.repo = "acme/api".into();
+        let message = state(&board, 42, true, &sources, "/project");
+        assert!(message.contains(r#""repo":"acme/api""#), "{message}");
+        assert!(message.contains(r#""sources":[{"label":"api","repo":"acme/api"}]"#), "{message}");
+        assert!(sync_choose(&sources, "/project").contains(r#""op":"sync-choose""#));
         assert_eq!(toast("error", "boom", "/p"), r#"{"level":"error","message":"boom","op":"toast","scope":"/p"}"#);
 
         let pieces = detail_init("zh-CN", serde_json::Map::new(), None, 42, "edit", "/p", None);
@@ -437,6 +474,12 @@ mod tests {
             image_added("open-task:shot-1.png", "data:image/png;base64,AAAA", "/p")
                 .contains(r#""op":"image-added""#)
         );
+
+        let files = files(&["src/a.rs".to_owned(), "README.md".to_owned()], true, "/p");
+        assert!(files.contains(r#""op":"files""#), "{files}");
+        assert!(files.contains(r#""files":["src/a.rs","README.md"]"#), "{files}");
+        assert!(files.contains(r#""truncated":true"#), "{files}");
+        assert!(files.contains(r#""scope":"/p""#), "{files}");
 
         assert!(sync_start("/p").contains(r#""op":"sync-start""#));
         assert!(sync_progress(3, "/p").contains(r#""page":3"#));

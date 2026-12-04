@@ -348,6 +348,24 @@ const expression = `(async () => {
 
   step("layout", document.getElementById("board").dataset.layout);
   step("escapeLeaks", sent.filter((message) => message.op === "escape").length);
+
+  // The check-mark button beside the cloud opens the repository menu; picking
+  // another checkout sends it with the next pull.
+  const source = q("sync-source");
+  const menu = q("sync-menu");
+  step("syncSourceHidden", source.hidden);
+  source.click();
+  await tick();
+  const rows = [...menu.querySelectorAll(".sync-menu__item")];
+  step("syncSourceMenu", {
+    hidden: menu.hidden,
+    rows: rows.map((row) => row.dataset.repo),
+    checked: rows.filter((row) => row.getAttribute("aria-current") === "true").map((row) => row.dataset.repo)
+  });
+  if (rows[1]) rows[1].click();
+  await tick();
+  step("syncSourcePick", sent.filter((message) => message.op === "sync-now" && message.repo).map((message) => message.repo));
+
   return JSON.stringify(report);
 })()`;
 

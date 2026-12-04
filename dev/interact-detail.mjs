@@ -2,8 +2,9 @@
  * Dev tool only — not part of the package.
  *
  * Drives the dialog's page (`detail.html`) in a real browser and reports what it
- * sent to the plugin: an autosaved edit, a ticked checkbox, a link, a send, a
- * deletion, and — on `?new=1` — the creation of a task.
+ * sent to the plugin: an autosaved edit, a ticked checkbox, a link, an `@` file
+ * completion, a paste, a send, a deletion, and — on `?new=1` — the creation of a
+ * task.
  *
  *   node dev/interact-detail.mjs <port>
  */
@@ -130,8 +131,44 @@ const expression = `(async () => {
       });
     }
 
-    step("paste", await pasteScreenshot());
+    // The details field's @: the page asks the plugin for the project's
+    // files once, filters them as the query grows, and inserts the chosen path.
+    async function mention() {
+      q("details-edit").click();
+      const field = q("field-details");
+      field.value = "Look at @";
+      field.setSelectionRange(field.value.length, field.value.length);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      for (let attempt = 0; attempt < 20 && q("mentions").hidden; attempt += 1) await tick();
+      const opened = !q("mentions").hidden;
+      field.value = "Look at @detail";
+      field.setSelectionRange(field.value.length, field.value.length);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      await tick();
+      const rows = [...q("mentions").querySelectorAll(".mention")].map((row) => row.textContent);
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await tick();
+      const inserted = field.value;
+      const closed = q("mentions").hidden;
+      field.value = inserted + "@web";
+      field.setSelectionRange(field.value.length, field.value.length);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      await tick();
+      const reopened = !q("mentions").hidden;
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      return {
+        asked: sent.filter((message) => message.op === "files").length,
+        opened: opened,
+        rows: rows,
+        inserted: inserted,
+        closed: closed,
+        reopened: reopened,
+        dismissed: q("mentions").hidden
+      };
+    }
+    step("mention", await mention());
 
+    step("paste", await pasteScreenshot());
     q("details-edit").click();
     q("field-details").value = q("field-details").value + "\\n\\n追加一行";
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));

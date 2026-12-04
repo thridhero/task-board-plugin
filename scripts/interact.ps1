@@ -8,8 +8,8 @@ DevTools port, then drives either page:
 `board` (new task, a card's dialog request, the card context menu with its
 details / edit / send-to-agent / delete confirmation dialog and Shift+F10, a drag
 between columns and a reorder inside one, the filter, clear done) or `detail` (autosave, a ticked
-checkbox, a link, Escape flushing a pending edit, send, delete in two clicks,
-and creating a task on a new form).
+checkbox, a link, an `@` file completion, Escape flushing a pending edit, send,
+delete in two clicks, and creating a task on a new form).
 The Rust tests cover the plugin; this covers the pages.
 
 .PARAMETER Query

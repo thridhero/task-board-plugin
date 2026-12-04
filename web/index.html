@@ -22,7 +22,8 @@
         </label>
         <div class="toolbar__end">
           <span class="counts" id="counts"></span>
-          <button type="button" class="icon-button" id="sync" data-icon="sync" hidden></button>
+          <button type="button" class="icon-button" id="sync-source" data-icon="chevron" hidden></button>
+          <button type="button" class="icon-button" id="sync" data-icon="github" hidden></button>
           <button type="button" class="icon-button" id="clear" data-icon="check"></button>
           <button type="button" class="icon-button" id="refresh" data-icon="refresh"></button>
         </div>
@@ -37,6 +38,8 @@
         <p class="empty__body" id="empty-body"></p>
         <button type="button" class="button button--primary" id="empty-action"></button>
       </div>
+
+      <div class="card-menu sync-menu" id="sync-menu" role="menu" aria-label="GitHub repository" hidden></div>
 
       <div class="card-menu" id="card-menu" role="menu" aria-label="Task actions" hidden>
         <button type="button" class="card-menu__item" id="card-menu-details" role="menuitem">

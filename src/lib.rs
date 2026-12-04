@@ -51,6 +51,9 @@ pub const SETTING_PROJECT: &str = "sync.project";
 pub const SETTING_REPOS: &str = "sync.repos";
 /// Titles named in one aggregated due reminder.
 const REMINDER_TITLES: usize = 5;
+/// How many project paths one `@` completion answer carries: the page filters
+/// them locally, so this bounds the message, not the search.
+const MENTION_FILES: u32 = 2_000;
 
 /// What the dialog is showing: the empty new-task form, or one task. `edit`
 /// says the form was asked for from the card menu, so the details open for
@@ -85,9 +88,17 @@ pub struct TaskBoard {
     /// The language the pages were last given, so a change of the IDE language
     /// reaches them instead of waiting for a reload.
     locale: String,
+    /// The grants this instance was started with: a missing `secrets` grant
+    /// turns the GitHub button into a permissions hint instead of a token hint.
+    grants: Vec<String>,
 }
 
 impl TaskBoard {
+    /// Whether this instance was started with `capability` granted.
+    fn granted(&self, capability: &str) -> bool {
+        self.grants.iter().any(|grant| grant == capability)
+    }
+
     /// Every entry point starts from what is stored for the invoking window's
     /// project, so several windows never drift apart even though each has its
     /// own instance. The Settings page is re-read here too: a project typed in
@@ -129,18 +140,21 @@ impl TaskBoard {
     }
 
     fn post_state(&self) {
-        let message = protocol::state(&self.board, now_ms(), github::connected(), &self.scope);
+        let sources = self.sync_sources();
+        let message = protocol::state(&self.board, now_ms(), github::connected(), &sources, &self.scope);
         let _ = host::post_view_message(VIEW, &message);
     }
 
     fn post_init(&mut self, nonce: Option<&str>) {
         let tag = host::locale();
+        let sources = self.sync_sources();
         let message = protocol::init(
             &tag,
             i18n::page_strings(&tag),
             &self.board,
             now_ms(),
             github::connected(),
+            &sources,
             &self.scope,
             nonce,
         );
@@ -194,6 +208,29 @@ impl TaskBoard {
         if let Some(task) = self.board.task(id) {
             let _ = host::post_view_message(DETAIL, &protocol::detail_task(task, &self.scope));
         }
+    }
+
+    /// Hands the dialog the project's files for its `@` completion. The paths
+    /// are relative to the root, which is what the page inserts and the agent
+    /// reads afterwards. A page that asks without a project, or after a refused
+    /// read, gets an empty list rather than waiting forever.
+    fn post_files(&self, tag: &str) {
+        let mut paths = Vec::new();
+        let mut truncated = false;
+        if let Some(project) = &self.project {
+            match project.find_files("**/*", MENTION_FILES) {
+                Ok(found) => {
+                    truncated = found.len() >= MENTION_FILES as usize;
+                    let root = project.root().unwrap_or_default();
+                    paths = found.iter().filter_map(|path| project_relative(path, &root)).collect();
+                }
+                Err(error) => {
+                    host::log(LogLevel::Warn, &format!("open-task: could not list the project files: {error}"));
+                    self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.files"));
+                }
+            }
+        }
+        let _ = host::post_view_message(DETAIL, &protocol::files(&paths, truncated, &self.scope));
     }
 
     fn toast(&self, level: &str, message: &str) {
@@ -369,12 +406,12 @@ impl TaskBoard {
                     host::log(LogLevel::Warn, &format!("open-task: could not open the new-task dialog: {error}"));
                 }
             }
-            PageMessage::SyncNow => {
-                let feedback = self.run_sync(now_ms(), tag, &repo_hint(Some(ctx)));
+            PageMessage::SyncNow { repo } => {
+                let feedback = self.sync_now(tag, repo);
                 self.toast(feedback.level(), feedback.text());
             }
             PageMessage::Connect => {
-                let feedback = self.connect(tag, &repo_hint(Some(ctx)));
+                let feedback = self.connect(tag);
                 self.toast(feedback.level(), feedback.text());
                 self.post_state();
             }
@@ -502,6 +539,7 @@ impl TaskBoard {
                 }
             }
             PageMessage::PasteImage(data_url) => self.paste_image(&data_url, tag),
+            PageMessage::Files => self.post_files(tag),
             PageMessage::ResolveConflict { id, take } => {
                 let take_remote = take.trim().eq_ignore_ascii_case("remote");
                 if github::resolve_conflict(&mut self.board, now, &id, take_remote) {
@@ -561,12 +599,73 @@ impl TaskBoard {
                 self.toast_to(DETAIL, "error", &i18n::t_at(tag, "msg.error.imageStore"));
             }
         }
-    }    /// One pull: read the project page by page, tell the page how far it got,
+    }
+
+    /// The repositories the sync menu can offer for this board. A Projects v2
+    /// board is configured explicitly, so it has no repository choice.
+    fn sync_sources(&self) -> Vec<github::SyncSource> {
+        if github::parse_project(self.board.sync.config.project.trim()).is_some() {
+            return Vec::new();
+        }
+        github::sources(&self.board, self.project.as_ref())
+    }
+
+    /// The board project's own GitHub remote; never another window's.
+    fn repo_hint(&self) -> String {
+        project_repo(self.project.as_ref())
+    }
+
+    /// The GitHub button: pick a source for this board when the workspace has
+    /// several, then pull. `picked` is the `owner/repo` (or repository URL) the
+    /// page's sync-source menu sent; it is remembered on the board, so the next
+    /// click does not ask again and never falls back to another project.
+    fn sync_now(&mut self, tag: &str, picked: Option<String>) -> dispatch::Feedback {
+        if let Some(raw) = picked.as_deref() {
+            let Some(repo) = github::parse_repo_input(raw) else {
+                return dispatch::Feedback::Error(i18n::t_at(tag, "msg.error.syncSource"));
+            };
+            if repo != self.board.sync.config.repo {
+                self.board.sync.config.repo = repo;
+                let _ = store::save(self.project.as_ref(), &self.board);
+            }
+        }
+        if !self.granted("secrets") {
+            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.error.syncDenied"));
+        }
+        if !github::connected() {
+            return dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.needToken"));
+        }
+
+        let hint = self.repo_hint();
+        let configured = self.board.sync.config.project.trim();
+        let settings_source = !configured.is_empty() || !self.board.sync.config.repo_filter.trim().is_empty();
+        let chosen = self.board.sync.config.repo.trim().to_owned();
+        if chosen.is_empty() && !settings_source {
+            let sources = self.sync_sources();
+            if sources.len() > 1 {
+                let _ = host::post_view_message(VIEW, &protocol::sync_choose(&sources, &self.scope));
+                return dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.choose"));
+            }
+            if let Some(source) = sources.first() {
+                self.board.sync.config.repo = source.repo.clone();
+                let _ = store::save(self.project.as_ref(), &self.board);
+                self.post_state();
+                return self.run_sync(now_ms(), tag, &source.repo);
+            }
+        }
+        let default = if chosen.is_empty() { hint } else { chosen };
+        self.run_sync(now_ms(), tag, &default)
+    }
+
+    /// One pull: read the project page by page, tell the page how far it got,
     /// and answer with the line the toast shows. Nothing is reported as an
     /// error the board cannot recover from: the next click simply tries again.
     fn run_sync(&mut self, now: i64, tag: &str, repo_hint: &str) -> dispatch::Feedback {
+        if !self.granted("secrets") {
+            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.error.syncDenied"));
+        }
         if !github::connected() {
-            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.sync.noConfig"));
+            return dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.needToken"));
         }
         let _ = host::post_view_message(VIEW, &protocol::sync_start(&self.scope));
         let mut failure = None;
@@ -620,49 +719,28 @@ impl TaskBoard {
         dispatch::Feedback::Error(message)
     }
 
-    /// Asks for a token, keeps it in the secrets store and resolves the
-    /// project once, so the first click afterwards does not need the dialog.
-    fn connect(&mut self, tag: &str, repo_hint: &str) -> dispatch::Feedback {
-        let asked = match host::input(&i18n::t_at(tag, "msg.sync.tokenPrompt"), None) {
-            Ok(value) => value,
-            Err(Error::Denied(_)) => {
-                return dispatch::Feedback::Error(i18n::t_at(tag, "msg.error.syncDenied"));
-            }
-            Err(error) => {
-                return dispatch::Feedback::Error(i18n::fmt_at(
-                    tag,
-                    "msg.error.syncNetwork",
-                    &[("reason", &error.to_string())],
-                ));
-            }
-        };
-        let Some(value) = asked else {
-            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.sync.cancelled"));
-        };
-        let token = value.trim().to_owned();
-        if token.is_empty() {
-            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.sync.cancelled"));
+    /// Checks the token the user stored under Settings › Plugins › Task Board ›
+    /// Secrets and remembers whose it is, so the button switches to Pull. The
+    /// token itself never passes through the plugin. Without one this says where
+    /// to put it instead of asking for it.
+    fn connect(&mut self, tag: &str) -> dispatch::Feedback {
+        if !self.granted("secrets") {
+            return dispatch::Feedback::Error(i18n::t_at(tag, "msg.error.syncDenied"));
         }
-        if let Err(error) = host::secret_set(github::TOKEN_SECRET, &token) {
-            return dispatch::Feedback::Error(i18n::fmt_at(
-                tag,
-                "msg.error.syncNetwork",
-                &[("reason", &error.to_string())],
-            ));
+        if !github::connected() {
+            return dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.needToken"));
         }
         let login = match github::viewer_login() {
             Ok(login) => login,
-            Err(error) => {
-                let _ = host::secret_delete(github::TOKEN_SECRET);
-                return dispatch::Feedback::Error(error.message(tag));
-            }
+            Err(error) => return dispatch::Feedback::Error(error.message(tag)),
         };
+        // A new token can belong to another account: resolve the project again
+        // on the next pull instead of reusing the cached node id. The token is
+        // left in place even when GitHub refuses it, so the user can replace it
+        // under Settings instead of typing it again.
         self.board.sync.config.login = Some(login.clone());
         self.board.sync.config.project_id = None;
         self.board.sync.config.project_title = None;
-        if self.board.sync.config.project.trim().is_empty() {
-            self.board.sync.config.project = repo_hint.to_owned();
-        }
         let _ = store::save(self.project.as_ref(), &self.board);
         dispatch::Feedback::Info(i18n::fmt_at(tag, "msg.sync.connected", &[("login", &login)]))
     }
@@ -675,24 +753,26 @@ impl TaskBoard {
         dispatch::Feedback::Info(i18n::t_at(tag, "msg.sync.disconnected"))
     }
 
-    /// Reads the two sync settings once, at activation. A setting the user filled
-    /// in wins over what the board stored (the IDE's Settings page is the
-    /// authority); an empty one leaves the stored value alone, because "connect"
-    /// derives a project from the open project's origin and the plugin cannot
-    /// write settings back.
+    /// Reads the two source settings on every entry point. A value the user
+    /// typed wins over what the board stored, and clearing a field clears the
+    /// stored value too, so the empty Projects v2 board setting really switches
+    /// to repository issues. A repository picked in the toolbar menu is a board
+    /// choice; changing either setting clears it so the new setting is visible.
     fn apply_settings(&mut self) {
-        let project = host::setting_string(SETTING_PROJECT).unwrap_or_default();
-        let filter = host::setting_string(SETTING_REPOS).unwrap_or_default();
+        let project = host::setting_string(SETTING_PROJECT).unwrap_or_default().trim().to_owned();
+        let filter = host::setting_string(SETTING_REPOS).unwrap_or_default().trim().to_owned();
         let mut changed = false;
-        if !project.trim().is_empty() && project.trim() != self.board.sync.config.project.trim() {
+        if project != self.board.sync.config.project.trim() {
             self.board.sync.config.project = project;
             // A different project invalidates the resolved node id.
             self.board.sync.config.project_id = None;
             self.board.sync.config.project_title = None;
+            self.board.sync.config.repo.clear();
             changed = true;
         }
-        if !filter.trim().is_empty() && filter.trim() != self.board.sync.config.repo_filter.trim() {
+        if filter != self.board.sync.config.repo_filter.trim() {
             self.board.sync.config.repo_filter = filter;
+            self.board.sync.config.repo.clear();
             changed = true;
         }
         if changed {
@@ -711,7 +791,8 @@ impl TaskBoard {
     /// OpenIDEA decides whether a tool window is open, and a plugin cannot open
     /// one from activation (there is no window there). So the board is docked
     /// where it belongs and introduced once: a balloon with a button that runs
-    /// `open`, the same command the main-toolbar button and the status item use.
+    /// `open`, the same command the lower-left tool window button and the status
+    /// item use.
     fn announce_once(&self) {
         if matches!(host::storage::get(ANNOUNCED), Ok(Some(_))) {
             return;
@@ -741,10 +822,25 @@ fn fields_of(edit: protocol::EditRequest) -> TaskFields {
     }
 }
 
-/// The open project's `owner/repo`, used when the sync's project setting is
-/// empty: the dialog then has a sensible default instead of a blank field.
-fn repo_hint(ctx: Option<&Invocation>) -> String {
-    let Some(project) = ctx.and_then(Invocation::project) else { return String::new() };
+/// `path` relative to `root`, `/`-separated; `None` when it is not below it.
+/// The host hands both as `/` paths, but a Windows root may carry a trailing
+/// separator, and the page must never see one.
+fn project_relative(path: &str, root: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    let rest = path.strip_prefix(root)?.strip_prefix('/')?;
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+/// The open project's GitHub `owner/repo`, used as the default repository
+/// filter and as the source of the linked-project lookup when no repository has
+/// been picked. A non-GitHub remote yields nothing: it cannot stand for GitHub.
+fn project_repo(project: Option<&Project>) -> String {
+    let Some(project) = project else { return String::new() };
     match project.vcs_remotes() {
         Ok(remotes) => github::repo_from_remotes(&remotes),
         Err(error) => {
@@ -755,7 +851,8 @@ fn repo_hint(ctx: Option<&Invocation>) -> String {
 }
 
 impl Plugin for TaskBoard {
-    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+    fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        self.grants = ctx.capabilities.clone();
         self.sync(None);
         self.locale = host::locale();
         self.publish_status();
@@ -825,13 +922,14 @@ impl Plugin for TaskBoard {
                 Ok(Some(i18n::t_at(&tag, "msg.info.nothingDue")))
             }
             "sync-now" => {
-                let feedback = self.run_sync(now, &tag, &repo_hint(Some(ctx)));
+                let feedback = self.sync_now(&tag, None);
                 self.toast(feedback.level(), feedback.text());
                 Ok(Some(feedback.text().to_owned()))
             }
             "connect-github" => {
-                let feedback = self.connect(&tag, &repo_hint(Some(ctx)));
+                let feedback = self.connect(&tag);
                 self.toast(feedback.level(), feedback.text());
+                self.post_state();
                 Ok(Some(feedback.text().to_owned()))
             }
             "disconnect-github" => {
@@ -1033,10 +1131,68 @@ mod tests {
         assert!(!stored_board(&host).to_string().contains("t0ken"));
     }
 
-    /// Without a token the same button asks for one, and a dismissed prompt
-    /// changes nothing.
+    /// With no Projects v2 board set, the button follows the open repository's
+    /// issues; the origin supplies owner/repo, not a project number.
     #[test]
-    fn the_button_connects_when_no_token_is_stored() {
+    fn the_button_pulls_the_repository_issues_when_no_project_is_set() {
+        let host = test_host();
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
+        host.set_vcs_remotes(&[("origin", "git@github.com:acme/api.git")]);
+        host.set_setting(SETTING_PROJECT, "\"\"");
+        host.on_fetch(|_| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"data":{"repository":{"issues":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"I_1","number":41,"title":"From the issues page","body":"repo issue","state":"OPEN","url":"https://github.com/acme/api/issues/41","updatedAt":"2024-01-01T12:00:00Z","labels":{"nodes":[{"name":"in progress"}]}}]}}}}"#.to_vec(),
+            })
+        });
+        let mut plugin = activate(&host);
+
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+
+        let tasks = latest_of(&host, VIEW, "state").unwrap()["tasks"].as_array().unwrap().clone();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["title"].as_str(), Some("From the issues page"));
+        assert_eq!(tasks[0]["status"].as_str(), Some("doing"), "the in-progress label lands in the middle column");
+        assert_eq!(tasks[0]["external"]["repo"].as_str(), Some("acme/api"));
+        assert_eq!(tasks[0]["external"]["number"].as_u64(), Some(41));
+        assert_eq!(latest_of(&host, VIEW, "sync-done").unwrap()["added"].as_u64(), Some(1));
+        assert_eq!(latest_of(&host, VIEW, "state").unwrap()["sync"]["project"].as_str(), Some("acme/api"));
+    }
+
+
+    /// The token lives in Settings › Plugins › Task Board › Secrets; the
+    /// Connect command only asks GitHub whose token it is.
+    /// A repository URL pasted into the project field is a repository source,
+    /// not a reason to refuse the pull.
+    #[test]
+    fn a_repository_url_in_the_project_setting_pulls_its_issues() {
+        let host = test_host();
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
+        host.set_setting(SETTING_PROJECT, "\"https://github.com/thridhero/task-board-plugin\"");
+        host.on_fetch(|_| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"data":{"repository":{"issues":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"I_1","number":1,"title":"From a pasted URL","body":"repo issue","state":"OPEN","url":"https://github.com/thridhero/task-board-plugin/issues/1","updatedAt":"2024-01-01T12:00:00Z","labels":{"nodes":[]}}]}}}}"#.to_vec(),
+            })
+        });
+        let mut plugin = activate(&host);
+
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+
+        let tasks = latest_of(&host, VIEW, "state").unwrap()["tasks"].as_array().unwrap().clone();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["title"].as_str(), Some("From a pasted URL"));
+        assert_eq!(latest_of(&host, VIEW, "sync-done").unwrap()["added"].as_u64(), Some(1));
+        assert_eq!(
+            latest_of(&host, VIEW, "state").unwrap()["sync"]["project"].as_str(),
+            Some("thridhero/task-board-plugin")
+        );
+    }
+
+    #[test]
+    fn the_connect_command_verifies_the_token_stored_in_settings() {
         let host = test_host().with_capabilities(&[
             "storage",
             "project.read",
@@ -1048,6 +1204,12 @@ mod tests {
         host.on_fetch(|request| {
             let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or(b""));
             assert!(body.contains("viewer"), "connecting asks who the token belongs to: {body}");
+            let auth = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(auth, Some("Bearer t0ken"), "the host filled the secret placeholder in");
             Ok(openidea_plugin::HttpResponse {
                 status: 200,
                 headers: Vec::new(),
@@ -1055,15 +1217,15 @@ mod tests {
             })
         });
         let mut plugin = activate(&host);
-        // A secret has to be declared before the plugin may write it.
-        host.declare_secret(github::TOKEN_SECRET);
-        host.answer_next_prompt(Some(&["t0ken"]));
+        // What the settings secret field does: the value reaches the secret store
+        // without the plugin ever seeing it.
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
         board(&host, &mut plugin, r#"{"op":"connect"}"#);
 
         let toast = latest_of(&host, VIEW, "toast").expect("a toast");
         assert_eq!(toast["level"].as_str(), Some("info"), "{toast}");
         assert!(toast["message"].as_str().unwrap().contains("octocat"), "{toast}");
-        assert!(github::connected(), "the token reached the secrets store");
+        assert!(github::connected(), "the token is set");
         assert_eq!(plugin.board.sync.config.login.as_deref(), Some("octocat"));
 
         // The page's next snapshot says the button now pulls.
@@ -1071,9 +1233,9 @@ mod tests {
         assert_eq!(latest_of(&host, VIEW, "state").unwrap()["sync"]["connected"].as_bool(), Some(true));
     }
 
-    /// A dismissed prompt is not a failure to shout about, and stores nothing.
+    /// No token: the button says where to put it, and nothing is requested.
     #[test]
-    fn a_dismissed_prompt_stores_no_token() {
+    fn without_a_token_the_connect_button_points_at_the_settings_secret() {
         let host = test_host().with_capabilities(&[
             "storage",
             "project.read",
@@ -1081,14 +1243,77 @@ mod tests {
             "secrets",
             "net:api.github.com",
         ]);
-        host.declare_secret(github::TOKEN_SECRET);
         let mut plugin = activate(&host);
-        host.answer_next_prompt(None);
+        board(&host, &mut plugin, r#"{"op":"connect"}"#);
+        let toast = latest_of(&host, VIEW, "toast").unwrap();
+        assert_eq!(toast["level"].as_str(), Some("info"), "a setup hint, not a failure");
+        let text = toast["message"].as_str().unwrap();
+        assert!(text.contains("Settings"), "it names where the token goes: {text}");
+        assert!(!github::connected());
+        assert!(host.requests().is_empty(), "without a token there is nothing to ask GitHub");
+    }
+
+    /// Without the secrets grant the field can still hold a token, but the
+    /// plugin cannot read it: the button names the grant, not the token.
+    #[test]
+    fn a_missing_secrets_grant_is_named_before_the_token() {
+        let host = test_host().with_capabilities(&[
+            "storage",
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "net:api.github.com",
+        ]);
+        host.set_secret(github::TOKEN_SECRET, "t0ken");
+        let mut plugin = activate(&host);
         board(&host, &mut plugin, r#"{"op":"connect"}"#);
         let toast = latest_of(&host, VIEW, "toast").unwrap();
         assert_eq!(toast["level"].as_str(), Some("error"));
-        assert!(!github::connected());
+        let text = toast["message"].as_str().unwrap();
+        assert!(text.contains("Grant"), "it names the missing permission: {text}");
+        assert!(!github::connected(), "without the grant the token is invisible");
         assert!(host.requests().is_empty());
+    }
+
+    /// A pull without a token is the same setup hint, before any request.
+    #[test]
+    fn a_pull_without_a_token_points_at_the_settings_secret() {
+        let host = test_host().with_capabilities(&[
+            "storage",
+            "project.read",
+            "project.write",
+            "secrets",
+            "net:api.github.com",
+        ]);
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
+        let toast = latest_of(&host, VIEW, "toast").unwrap();
+        assert_eq!(toast["level"].as_str(), Some("info"));
+        assert!(toast["message"].as_str().unwrap().contains("Settings"));
+        assert!(host.requests().is_empty());
+        assert!(latest_of(&host, VIEW, "sync-start").is_none(), "a pull does not pretend to start");
+    }
+
+    /// A refused token stays stored: it is a long-term settings value, so the
+    /// user replaces it rather than the plugin deleting it.
+    #[test]
+    fn a_refused_token_is_kept_for_the_settings_page_to_replace() {
+        let host = test_host().with_capabilities(&[
+            "storage",
+            "project.read",
+            "project.write",
+            "secrets",
+            "net:api.github.com",
+        ]);
+        host.set_secret(github::TOKEN_SECRET, "bad");
+        host.on_fetch(|_| Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: Vec::new() }));
+        let mut plugin = activate(&host);
+        board(&host, &mut plugin, r#"{"op":"connect"}"#);
+        let toast = latest_of(&host, VIEW, "toast").unwrap();
+        assert_eq!(toast["level"].as_str(), Some("error"));
+        assert!(toast["message"].as_str().unwrap().contains("Settings"), "{toast}");
+        assert!(github::connected(), "the refused token is not deleted");
+        assert!(plugin.board.sync.config.login.is_none());
     }
 
     /// The pull that cannot reach GitHub says so once and keeps the board.
@@ -1160,6 +1385,7 @@ mod tests {
         // issues; only the setting arrives late.
         host.set_setting(SETTING_PROJECT, "\"\"");
         board(&host, &mut plugin, r#"{"op":"state"}"#);
+        assert!(plugin.board.sync.config.project.is_empty(), "clearing the setting switches to repository issues");
 
         host.set_setting(SETTING_PROJECT, "\"acme/7\"");
         board(&host, &mut plugin, r#"{"op":"sync-now"}"#);
@@ -1606,6 +1832,44 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_lists_project_files_relative_to_the_root() {
+        let host = test_host();
+        host.add_file("src/detail.js", "//");
+        host.add_file("README.md", "#");
+        host.add_file("src/deep/nested.rs", "fn main() {}");
+        let mut plugin = activate(&host);
+        dialog(&host, &mut plugin, r#"{"op":"files"}"#);
+
+        let answer = latest_of(&host, DETAIL, "files").expect("the page gets the files");
+        let listed: Vec<&str> =
+            answer["files"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(listed, ["README.md", "src/deep/nested.rs", "src/detail.js"]);
+        assert_eq!(answer["truncated"].as_bool(), Some(false));
+        assert_eq!(answer["scope"].as_str(), Some("/project"));
+    }
+
+    #[test]
+    fn only_paths_below_the_root_become_references() {
+        assert_eq!(project_relative("/project/src/a.rs", "/project"), Some("src/a.rs".to_owned()));
+        assert_eq!(project_relative("/project/README.md", "/project/"), Some("README.md".to_owned()));
+        assert_eq!(project_relative(r"C:\project\src\a.rs", r"C:\project"), Some("src/a.rs".to_owned()));
+        assert_eq!(project_relative("/other/src/a.rs", "/project"), None);
+        assert_eq!(project_relative("/project", "/project"), None);
+    }
+
+    #[test]
+    fn a_completion_without_a_project_answers_with_no_files() {
+        let host = test_host();
+        host.set_project_root(None);
+        let mut plugin = activate(&host);
+        dialog(&host, &mut plugin, r#"{"op":"files"}"#);
+
+        let answer = latest_of(&host, DETAIL, "files").expect("the page gets an answer");
+        assert_eq!(answer["files"].as_array().map(Vec::len), Some(0));
+        assert_eq!(answer["truncated"].as_bool(), Some(false));
+    }
+
+    #[test]
     fn a_closed_dialog_forgets_its_task() {
         let host = test_host();
         let mut plugin = activate(&host);
@@ -1795,9 +2059,16 @@ mod tests {
         assert!(manifest.contains("engines.openidea = \"^1.18\""));
         assert!(manifest.contains("wasm = \"dist/plugin.wasm\""));
         assert!(manifest.contains("activation = [\"on-view:board\", \"on-startup-finished\", \"on-schedule:60\"]"));
-        assert!(manifest.contains("secondary = true"), "the board docks to the bottom-right of the right side");
-        assert!(manifest.contains("menu = \"mainToolbar\""), "the board has a main-toolbar button");
-        assert!(manifest.contains("icon = \"icons/board.svg\""), "the command shows an icon in the toolbar");
+        assert!(manifest.contains("location = \"bottom\""), "the board docks at the bottom, in the lower-left stripe group");
+        assert!(!manifest.contains("menu = \"mainToolbar\""), "the board does not take a main-toolbar button");
+        assert!(!manifest.contains("secondary = true"), "the board's bottom dock is primary, not the bottom-right split");
+        assert!(manifest.contains("icon = \"icons/board.svg\""), "the view and the command show the board icon");
+        // The IDE's icon renderer keeps only the root's viewBox, so presentation
+        // attributes on the root SVG would be dropped and the icon would be invisible.
+        let board_icon = std::fs::read_to_string("icons/board.svg").unwrap();
+        let root = &board_icon[..board_icon.find('>').unwrap()];
+        assert!(!root.contains("stroke="), "the board icon's stroke belongs on the shapes, not the root");
+        assert!(!root.contains("fill="), "the board icon's fill belongs on the shapes, not the root");
         assert!(manifest.contains("[[contributes.dialogs]]"), "the detail form is a dialog");
         assert!(manifest.contains("web = \"web/detail.html\""), "the dialog's page is declared");
         assert!(manifest.contains("required = [\"storage\", \"project.read\", \"project.write\"]"));
@@ -1810,6 +2081,17 @@ mod tests {
         }
         assert!(manifest.contains("schema = \"settings.json\""), "the sync settings are declared");
         assert!(std::path::Path::new("settings.json").exists(), "settings.json is part of the package");
+        // The token is a declared secret, so Settings › Plugins › Task Board
+        // shows a password field whose value goes to the OS credential store.
+        // It must never become an ordinary settings property (those are plain
+        // JSON in settings.toml, and Settings Sync would carry them along).
+        assert!(
+            manifest.contains(&format!("[[contributes.secrets]]\nname = \"{}\"", github::TOKEN_SECRET)),
+            "plugin.toml does not declare the GitHub token secret"
+        );
+        assert!(manifest.contains("label = \"GitHub token\""), "the secret needs a settings-page label");
+        let settings = std::fs::read_to_string("settings.json").unwrap();
+        assert!(!settings.to_ascii_lowercase().contains("token"), "the token must not be a settings property");
     }
 }
 

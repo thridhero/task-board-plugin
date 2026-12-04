@@ -5,8 +5,9 @@
 //! Issue into the board; the merge is idempotent, so a crash mid-way, a second
 //! click or a closed window can never duplicate or lose a card.
 //!
-//! The token never enters the plugin: requests carry `{{secret:github_token}}`
-//! and the IDE fills it in.
+//! The token never enters the plugin: the user stores it under
+//! `[[contributes.secrets]]` in Settings › Plugins › Task Board, requests carry
+//! `{{secret:github_token}}` and the IDE fills it in.
 
 use std::collections::HashSet;
 
@@ -19,7 +20,8 @@ use crate::i18n;
 use crate::model::{Board, External, RemoteSnapshot, Status, TaskFields, details_of, hash_fields, title_of};
 use crate::store;
 
-/// The secret holding the token; the IDE substitutes it into the request header.
+/// The secret holding the token, declared under `[[contributes.secrets]]`; the
+/// IDE substitutes it into the request header.
 pub const TOKEN_SECRET: &str = "github_token";
 /// The GraphQL endpoint.
 pub const API_URL: &str = "https://api.github.com/graphql";
@@ -65,6 +67,28 @@ const ITEMS_QUERY: &str = r#"query ProjectItems($project: ID!, $first: Int!, $af
 const PROJECT_QUERY: &str = r#"query Project($owner: String!, $number: Int!) {
   organization(login: $owner) { projectV2(number: $number) { id title } }
   user(login: $owner) { projectV2(number: $number) { id title } }
+}"#;
+
+/// One repository's issues, open and closed, when no Projects v2 project is
+/// configured. GraphQL's issue connection excludes pull requests, unlike the
+/// REST `/issues` endpoint.
+const REPO_ISSUES_QUERY: &str = r#"query RepositoryIssues($owner: String!, $name: String!, $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: $first, after: $after, states: [OPEN, CLOSED], orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id
+        number
+        title
+        body
+        state
+        url
+        updatedAt
+        labels(first: 20) { nodes { name } }
+      }
+    }
+  }
 }"#;
 
 const VIEWER_QUERY: &str = "query { viewer { login } }";
@@ -122,7 +146,8 @@ impl Failure {
     }
 }
 
-/// Whether a token is stored. `false` means the button offers to connect.
+/// Whether the user stored a token in Settings. `false` means the button
+/// offers to connect and says where the token goes.
 pub fn connected() -> bool {
     host::secret_is_set(TOKEN_SECRET)
 }
@@ -139,6 +164,15 @@ struct RemoteIssue {
     url: String,
     updated_at: i64,
     status: Option<String>,
+}
+
+/// One repository the sync-source menu can pull. `label` is the local project
+/// folder's name, so two checkouts of the same repository stay tellable apart.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSource {
+    pub repo: String,
+    pub label: String,
 }
 
 /// The repositories a run takes; empty takes every one.
@@ -169,6 +203,11 @@ impl RepoFilter {
         Self { repos }
     }
 
+    /// The exact repositories an issue pull takes.
+    pub fn from_repos(repos: &[String]) -> Self {
+        Self { repos: repos.iter().map(|repo| repo.to_ascii_lowercase()).collect() }
+    }
+
     pub fn accepts(&self, repo: &str) -> bool {
         if self.repos.is_empty() {
             return true;
@@ -192,12 +231,36 @@ pub fn run(
     if !connected() {
         return Err(Failure::NotConnected);
     }
-    let project = board.sync.config.project.trim().to_owned();
-    if project.is_empty() {
-        return Err(Failure::NotConnected);
+    let configured = board.sync.config.project.trim().to_owned();
+    let chosen = board.sync.config.repo.trim().to_owned();
+    let chosen = (!chosen.is_empty()).then_some(chosen.as_str());
+    if configured.is_empty() {
+        // No project: the board follows the issues of the open repository (or
+        // the repositories the user listed), which is what the GitHub Issues
+        // page shows. A repository picked in the menu wins over the settings.
+        run_repository_issues(board, now, default_repo, store_project, progress, chosen)
+    } else if parse_project(&configured).is_some() {
+        run_project(board, now, default_repo, store_project, progress, &configured)
+    } else if let Some(repo) = parse_repo_input(&configured) {
+        // A repository URL in the project field (a very easy thing to paste):
+        // pull that repository's issues instead of refusing the whole run.
+        run_repository_issues(board, now, default_repo, store_project, progress, chosen.or(Some(&repo)))
+    } else {
+        Err(Failure::Config)
     }
-    let (owner, number) = parse_project(&project).ok_or(Failure::Config)?;
+}
 
+/// Pulls one Projects v2 board: resolve its node id once, then merge every page
+/// of items.
+fn run_project(
+    board: &mut Board,
+    now: i64,
+    default_repo: &str,
+    store_project: Option<&Project>,
+    progress: &mut dyn FnMut(u32),
+    configured: &str,
+) -> Result<Counts, Failure> {
+    let (owner, number) = parse_project(configured).ok_or(Failure::Config)?;
     let project_id = match board.sync.config.project_id.clone() {
         Some(id) => id,
         None => {
@@ -246,12 +309,123 @@ pub fn run(
         }
     }
 
-    detach_missing(board, &seen, &filter, &mut counts);
+    detach_missing(board, &seen, &filter, None, &mut counts);
     board.sync.last_success_at = Some(now);
     board.sync.last_error = None;
     let _ = store::save(store_project, board);
     Ok(counts)
 }
+
+/// Pulls the issues of one or more repositories: open and closed, so a card can
+/// move to Done and a closed issue is not mistaken for one that left the source.
+fn run_repository_issues(
+    board: &mut Board,
+    now: i64,
+    default_repo: &str,
+    store_project: Option<&Project>,
+    progress: &mut dyn FnMut(u32),
+    explicit: Option<&str>,
+) -> Result<Counts, Failure> {
+    let repos = repository_list(&board.sync.config.repo_filter, default_repo, explicit)?;
+    let filter = RepoFilter::from_repos(&repos);
+    board.sync.config.project_id = None;
+    board.sync.config.project_title = Some(repos.join(", "));
+    let mut counts = Counts::default();
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    // Repositories fully read this run; a truncated one must not have its cards
+    // marked detached just because a later page was not fetched.
+    let mut complete: HashSet<String> = HashSet::new();
+
+    for repo in &repos {
+        let (owner, name) = repo.split_once('/').ok_or(Failure::Config)?;
+        let mut after: Option<String> = None;
+        let mut repo_pages = 0u32;
+        loop {
+            let data = graphql(
+                REPO_ISSUES_QUERY,
+                json!({"owner": owner, "name": name, "first": PAGE_SIZE, "after": after}),
+            )?;
+            let issues = data.pointer("/repository/issues").ok_or(Failure::NotFound)?;
+            if repo_pages == 0 {
+                let total = issues.get("totalCount").and_then(Value::as_u64).unwrap_or(0);
+                if total > MAX_ITEMS {
+                    return Err(Failure::TooLarge);
+                }
+            }
+            for node in issues.get("nodes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+                if let Some(issue) = parse_repository_issue(node, repo) {
+                    apply_issue(board, &issue, &mut seen, &mut counts, now, &filter);
+                }
+            }
+            repo_pages += 1;
+            counts.pages += 1;
+            progress(counts.pages);
+            let _ = store::save(store_project, board);
+
+            let has_next = issues.pointer("/pageInfo/hasNextPage").and_then(Value::as_bool).unwrap_or(false);
+            if !has_next {
+                complete.insert(repo.to_ascii_lowercase());
+                break;
+            }
+            if repo_pages >= MAX_PAGES {
+                counts.truncated = true;
+                break;
+            }
+            after = issues.pointer("/pageInfo/endCursor").and_then(Value::as_str).map(str::to_owned);
+            if after.is_none() {
+                break;
+            }
+        }
+    }
+
+    detach_missing(board, &seen, &filter, Some(&complete), &mut counts);
+    board.sync.last_success_at = Some(now);
+    board.sync.last_error = None;
+    let _ = store::save(store_project, board);
+    Ok(counts)
+}
+
+/// The repositories whose issues a pull takes: the one picked in the sync
+/// menu, then the repository named by the project setting, then the
+/// `sync.repos` list, and finally the open project's GitHub remote. An explicit
+/// `owner/repo` is a filter of its own: it does not silently pull the other
+/// entries of `sync.repos` as well.
+fn repository_list(configured: &str, fallback: &str, explicit: Option<&str>) -> Result<Vec<String>, Failure> {
+    let mut entries: Vec<String> = match explicit.filter(|entry| !entry.trim().is_empty()) {
+        Some(entry) => vec![entry.to_owned()],
+        None => configured
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    };
+    if entries.is_empty() {
+        let fallback = fallback.trim();
+        if fallback.is_empty() {
+            return Err(Failure::NotConnected);
+        }
+        entries.push(fallback.to_owned());
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for entry in entries {
+        let repo = parse_repo_input(&entry).unwrap_or(entry);
+        let (owner, name) = repo.split_once('/').ok_or(Failure::Config)?;
+        if !valid_repo_part(owner) || !valid_repo_part(name) {
+            return Err(Failure::Config);
+        }
+        let repo = format!("{owner}/{name}");
+        if !unique.iter().any(|existing| existing.eq_ignore_ascii_case(&repo)) {
+            unique.push(repo);
+        }
+    }
+    Ok(unique)
+}
+
+fn valid_repo_part(part: &str) -> bool {
+    !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 
 /// Merges one issue. Idempotent: a second run over the same data changes
 /// nothing, and a card the user edited is never overwritten.
@@ -361,11 +535,24 @@ fn apply_issue(
     external.detached = false;
 }
 
-/// Cards whose issue is no longer in the project stay, but stop syncing.
-fn detach_missing(board: &mut Board, seen: &HashSet<(String, u64)>, filter: &RepoFilter, counts: &mut Counts) {
+/// Cards whose issue is no longer in the source stay, but stop syncing.
+/// `complete` limits this to repositories fully read in this run; a truncated
+/// repository keeps its unseen cards alive instead of detaching them by mistake.
+fn detach_missing(
+    board: &mut Board,
+    seen: &HashSet<(String, u64)>,
+    filter: &RepoFilter,
+    complete: Option<&HashSet<String>>,
+    counts: &mut Counts,
+) {
     for task in &mut board.tasks {
         let Some(external) = task.external.as_mut() else { continue };
         if !filter.accepts(&external.repo) || external.detached {
+            continue;
+        }
+        if let Some(complete) = complete
+            && !complete.contains(&external.repo.to_ascii_lowercase())
+        {
             continue;
         }
         if !seen.contains(&(external.repo.clone(), external.number)) {
@@ -455,7 +642,9 @@ pub fn parse_project(input: &str) -> Option<(String, u32)> {
     Some((owner.trim().to_owned(), number))
 }
 
-/// `owner/repo` out of an origin remote, in either the URL or the scp form.
+/// `owner/repo` out of a github.com remote, in either the URL or the scp form.
+/// Other hosts are ignored: the plugin only talks to api.github.com, and a
+/// GitLab/GHE origin must not become the issue source or the repository filter.
 pub fn repo_from_remotes(remotes: &[(String, String)]) -> String {
     let origin = remotes.iter().find(|(name, _)| name == "origin").map(|(_, url)| url);
     let candidates = origin.into_iter().chain(remotes.iter().map(|(_, url)| url));
@@ -467,19 +656,211 @@ pub fn repo_from_remotes(remotes: &[(String, String)]) -> String {
     String::new()
 }
 
-fn parse_remote(url: &str) -> Option<String> {
-    let text = url.trim().trim_end_matches('/');
-    let text = text.strip_suffix(".git").unwrap_or(text);
-    let path = if let Some((_, rest)) = text.split_once("://") {
-        rest.split_once('/').map(|(_, path)| path)?
-    } else {
-        text.split_once(':').map(|(_, path)| path)?
-    };
-    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if segments.len() != 2 {
+/// The repositories a sync run can pull: the board's own project first, the
+/// other open projects, the folders attached to any of them, and finally a
+/// repository picked earlier (so it stays visible even when its checkout was
+/// closed). A plain project's `.git/config` is read for its attachments because
+/// the IDE's project API only exposes one remote set per window.
+pub fn sources(board: &Board, current: Option<&Project>) -> Vec<SyncSource> {
+    let mut out: Vec<SyncSource> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(project) = current {
+        if let Some((repo, label)) = project_source(project) {
+            push_source(&mut out, &mut seen, repo, label);
+        }
+        workspace_sources(project, &mut out, &mut seen);
+    }
+    if let Ok(projects) = host::projects() {
+        for project in &projects {
+            if let Some((repo, label)) = project_source(project) {
+                push_source(&mut out, &mut seen, repo, label);
+            }
+            workspace_sources(project, &mut out, &mut seen);
+        }
+    }
+    // Repositories named in the settings are offered too, so the menu can switch
+    // between them after a board has a repository on record.
+    for entry in board.sync.config.repo_filter.split(',') {
+        if let Some(repo) = parse_repo_input(entry) {
+            push_source(&mut out, &mut seen, repo.clone(), repo);
+        }
+    }
+    if parse_project(board.sync.config.project.trim()).is_none()
+        && let Some(repo) = parse_repo_input(&board.sync.config.project)
+    {
+        push_source(&mut out, &mut seen, repo.clone(), repo);
+    }
+    let chosen = board.sync.config.repo.trim();
+    if !chosen.is_empty() {
+        push_source(&mut out, &mut seen, chosen.to_owned(), chosen.to_owned());
+    }
+    out
+}
+
+/// `(owner/repo, folder name)` for a project's own checkout.
+fn project_source(project: &Project) -> Option<(String, String)> {
+    let root = project.root().ok()?;
+    let repo = repo_from_remotes(&project.vcs_remotes().ok()?);
+    (!repo.is_empty()).then(|| (repo, folder_name(&root)))
+}
+
+fn push_source(out: &mut Vec<SyncSource>, seen: &mut HashSet<String>, repo: String, label: String) {
+    if repo.is_empty() || !seen.insert(repo.to_ascii_lowercase()) {
+        return;
+    }
+    out.push(SyncSource { repo, label });
+}
+
+/// The GitHub repositories of the folders attached to `project`. The primary
+/// root's `.openidea/workspace.json` lists them (the primary folder first), and
+/// each one's `.git/config` names its remote: the project API does not run VCS
+/// discovery over attachments. Anything unreadable (a container workspace, a
+/// worktree the sandbox refuses, a non-GitHub remote) is simply skipped.
+fn workspace_sources(project: &Project, out: &mut Vec<SyncSource>, seen: &mut HashSet<String>) {
+    let Ok(text) = project.read_file(".openidea/workspace.json") else { return };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else { return };
+    let Some(members) = value.get("projects").and_then(Value::as_array) else { return };
+    for member in members {
+        let Some(path) = member.as_str() else { continue };
+        if let Some(repo) = repo_at(project, path) {
+            push_source(out, seen, repo, folder_name(path));
+        }
+    }
+}
+
+/// The GitHub repository of the checkout at `root`, read from `.git/config`.
+/// A linked worktree stores `.git` as a file pointing at the real git directory,
+/// so that file is followed once.
+fn repo_at(project: &Project, root: &str) -> Option<String> {
+    let base = root.replace('\\', "/").trim_end_matches('/').to_owned();
+    if let Ok(text) = project.read_file(&format!("{base}/.git/config")) {
+        return repo_from_git_config(&text);
+    }
+    let pointer = project.read_file(&format!("{base}/.git")).ok()?;
+    let dir = pointer.lines().find_map(|line| line.trim().strip_prefix("gitdir:"))?.trim();
+    if dir.is_empty() {
         return None;
     }
-    Some(format!("{}/{}", segments[0], segments[1]))
+    let dir = if dir.starts_with('/') || dir.get(1..2).is_some_and(|rest| rest.starts_with(':')) {
+        dir.replace('\\', "/")
+    } else {
+        format!("{base}/{}", dir.replace('\\', "/"))
+    };
+    repo_from_git_config(&project.read_file(&format!("{}/config", dir.trim_end_matches('/'))).ok()?)
+}
+
+/// The `[remote "..."]` URLs of a `.git/config`, `origin` first.
+fn repo_from_git_config(text: &str) -> Option<String> {
+    let mut remotes: Vec<(String, String)> = Vec::new();
+    let mut remote = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            let header = line.trim_start_matches('[').trim_end_matches(']');
+            remote = header
+                .strip_prefix("remote ")
+                .map(|name| name.trim().trim_matches('"').to_owned())
+                .unwrap_or_default();
+            continue;
+        }
+        if remote.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            remotes.push((remote.clone(), value.trim().to_owned()));
+        }
+    }
+    let repo = repo_from_remotes(&remotes);
+    (!repo.is_empty()).then_some(repo)
+}
+
+/// The last segment of a `/`-separated project root, for the menu's label.
+fn folder_name(root: &str) -> String {
+    root.replace('\\', "/")
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(root)
+        .to_owned()
+}
+
+fn parse_remote(url: &str) -> Option<String> {
+    let text = url.trim().trim_end_matches('/');
+    let (host, path) = remote_host_path(text)?;
+    if !is_github_host(&host) {
+        return None;
+    }
+    repo_from_path(&path)
+}
+
+/// `owner/repo` out of an `owner/repo` entry, a repository URL
+/// (`https://github.com/acme/api`, `.git` optional) or an issue URL
+/// (`.../issues/12`). Returns `None` for a Projects v2 URL, another host, or
+/// anything that does not name a repository.
+pub fn parse_repo_input(input: &str) -> Option<String> {
+    let text = input.trim().trim_end_matches('/');
+    if text.is_empty() {
+        return None;
+    }
+    if let Some((host, path)) = remote_host_path(text) {
+        if !is_github_host(&host) {
+            return None;
+        }
+        return repo_from_path(&path);
+    }
+    // The short form has no host: exactly one slash, both parts repo-shaped.
+    let (owner, name) = text.split_once('/')?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    if name.contains('/') || !valid_repo_part(owner) || !valid_repo_part(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+fn is_github_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
+}
+
+/// Splits a URL (`https://host/path`, `ssh://git@host/path`) or an scp-like
+/// remote (`git@host:path`) into `(host, path)`. A bare `owner/repo` has no
+/// host and returns `None`.
+fn remote_host_path(text: &str) -> Option<(String, String)> {
+    if let Some((_, rest)) = text.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+        return Some((host.to_owned(), path.to_owned()));
+    }
+    let (authority, path) = text.split_once(':')?;
+    if authority.contains('/') {
+        return None;
+    }
+    let host = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    Some((host.to_owned(), path.to_owned()))
+}
+
+/// The first two path segments of a GitHub repository, unless the path is one
+/// of GitHub's non-repository pages (`/orgs/acme/projects/12`, `/settings/...`).
+fn repo_from_path(path: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if segments.len() < 2 || segments.iter().any(|part| *part == "projects") {
+        return None;
+    }
+    let (owner, name) = (segments[0], segments[1]);
+    if matches!(
+        owner,
+        "orgs" | "users" | "settings" | "sponsors" | "marketplace" | "topics" | "login" | "features"
+    ) {
+        return None;
+    }
+    if !valid_repo_part(owner) || !valid_repo_part(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
 }
 
 /// Confirms a token and returns the login it belongs to.
@@ -501,6 +882,37 @@ fn resolve_project(owner: &str, number: u32) -> Result<(String, String), Failure
         }
     }
     Err(Failure::NotFound)
+}
+
+/// One issue node from the repository's issue connection. Its state decides
+/// Todo/Done; an open issue carrying a "doing" label lands in Doing. Closed
+/// issues ignore labels so they cannot be pulled back out of Done.
+fn parse_repository_issue(node: &Value, repo: &str) -> Option<RemoteIssue> {
+    let state = node.get("state").and_then(Value::as_str).unwrap_or("OPEN");
+    let status = if state.eq_ignore_ascii_case("closed") {
+        None
+    } else {
+        node.pointer("/labels/nodes")
+            .and_then(Value::as_array)
+            .and_then(|labels| {
+                labels
+                    .iter()
+                    .filter_map(|label| label.get("name").and_then(Value::as_str))
+                    .find(|name| classify(name) == Some(Status::Doing))
+                    .map(str::to_owned)
+            })
+    };
+    Some(RemoteIssue {
+        item_id: node.get("id").and_then(Value::as_str)?.to_owned(),
+        repo: repo.to_owned(),
+        number: node.get("number").and_then(Value::as_u64)?,
+        title: node.get("title").and_then(Value::as_str).unwrap_or("").to_owned(),
+        body: node.get("body").and_then(Value::as_str).unwrap_or("").to_owned(),
+        state: state.to_owned(),
+        url: node.get("url").and_then(Value::as_str).unwrap_or("").to_owned(),
+        updated_at: node.get("updatedAt").and_then(Value::as_str).and_then(parse_time).unwrap_or(0),
+        status,
+    })
 }
 
 fn graphql(query: &str, variables: Value) -> Result<Value, Failure> {
@@ -544,7 +956,16 @@ fn graphql(query: &str, variables: Value) -> Result<Value, Failure> {
             .and_then(Value::as_str)
             .unwrap_or("no data")
             .to_owned();
-        return Err(if message.contains("Could not resolve") { Failure::NotFound } else { Failure::Network(message) });
+        let lower = message.to_ascii_lowercase();
+        return Err(if lower.contains("could not resolve") {
+            Failure::NotFound
+        } else if lower.contains("scope") || lower.contains("forbidden") || lower.contains("not been granted") {
+            // A token without `read:project` answers 200 with a GraphQL scope
+            // error; pointing at the token is more useful than "unreachable".
+            Failure::Auth
+        } else {
+            Failure::Network(message)
+        });
     };
     Ok(data.clone())
 }
@@ -666,6 +1087,31 @@ mod tests {
         if items.trim().is_empty() { 0 } else { items.matches("\"id\":\"PVTI").count() }
     }
 
+    /// A page of repository issues as GitHub answers the issue connection.
+    fn repo_issues_page(issues: &str, total: usize, has_next: bool, cursor: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"issues":{{"totalCount":{total},
+              "pageInfo":{{"hasNextPage":{has_next},"endCursor":{}}},
+              "nodes":[{issues}]}}}}}}}}"#,
+            serde_json::json!(cursor)
+        )
+    }
+
+    /// One issue node of the repository connection, optionally with labels.
+    fn repo_issue(number: u64, state: &str, labels: &[&str]) -> String {
+        let labels = if labels.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = labels.iter().map(|label| format!(r#"{{"name":{}}}"#, serde_json::json!(label))).collect();
+            format!(r#","labels":{{"nodes":[{}]}}"#, names.join(","))
+        };
+        format!(
+            r#"{{"id":"I_{number}","number":{number},"title":"Issue {number}","body":"body {number}",
+               "state":"{state}","url":"https://github.com/acme/api/issues/{number}",
+               "updatedAt":"2024-01-01T12:00:00Z"{labels}}}"#
+        )
+    }
+
     fn issue(item: &str, repo: &str, number: u64, status: Option<&str>, state: &str, updated: &str) -> String {
         let status = match status {
             Some(name) => format!(r#","status":{{"name":{}}}"#, serde_json::json!(name)),
@@ -726,9 +1172,33 @@ mod tests {
         ];
         assert_eq!(repo_from_remotes(&remotes), "acme/api");
         assert_eq!(repo_from_remotes(&[]), "");
-        // No origin: the first usable remote still names the repository.
+        // A GitHub remote in the ssh:// form is the same repository.
+        let ssh = vec![("origin".to_owned(), "ssh://git@github.com/acme/api.git".to_owned())];
+        assert_eq!(repo_from_remotes(&ssh), "acme/api");
+        // No origin and no GitHub remote: the first usable remote still names
+        // the repository only when it is on github.com.
         let mirror = vec![("upstream".to_owned(), "https://gitlab.com/x/y.git".to_owned())];
-        assert_eq!(repo_from_remotes(&mirror), "x/y");
+        assert_eq!(repo_from_remotes(&mirror), "", "a GitLab host is not the GitHub repository");
+        let ghe = vec![("origin".to_owned(), "git@ghe.example.com:acme/api.git".to_owned())];
+        assert_eq!(repo_from_remotes(&ghe), "", "only github.com is reachable with net:api.github.com");
+    }
+
+    #[test]
+    fn a_repository_url_is_accepted_where_a_repository_is_expected() {
+        assert_eq!(parse_repo_input("https://github.com/acme/api"), Some("acme/api".into()));
+        assert_eq!(parse_repo_input("https://github.com/acme/api/"), Some("acme/api".into()));
+        assert_eq!(parse_repo_input("https://github.com/acme/api.git"), Some("acme/api".into()));
+        assert_eq!(parse_repo_input("https://github.com/acme/api/issues/12"), Some("acme/api".into()));
+        assert_eq!(parse_repo_input("git@github.com:acme/api.git"), Some("acme/api".into()));
+        assert_eq!(parse_repo_input("ssh://git@github.com/acme/api.git"), Some("acme/api".into()));
+        assert_eq!(parse_repo_input("acme/api"), Some("acme/api".into()));
+        // A project URL is not a repository, and neither is another host.
+        assert_eq!(parse_repo_input("https://github.com/orgs/acme/projects/12"), None);
+        assert_eq!(parse_repo_input("https://github.com/users/me/projects/3"), None);
+        assert_eq!(parse_repo_input("https://gitlab.com/acme/api"), None);
+        assert_eq!(parse_repo_input("acme"), None);
+        assert_eq!(parse_repo_input("https://github.com/acme"), None);
+        assert_eq!(parse_repo_input(""), None);
     }
 
     #[test]
@@ -1007,7 +1477,7 @@ mod tests {
 
         // The next page does not contain it.
         let mut counts = Counts::default();
-        detach_missing(&mut board, &HashSet::new(), &RepoFilter::default(), &mut counts);
+        detach_missing(&mut board, &HashSet::new(), &RepoFilter::default(), None, &mut counts);
         assert_eq!(counts.detached, 1);
         let external = board.task("1").unwrap().external.as_ref().unwrap();
         assert!(external.detached);
@@ -1073,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn without_a_token_the_pull_asks_for_one_instead_of_requesting() {
+    fn without_a_token_the_pull_makes_no_request() {
         let host = MockHost::install().with_capabilities(&["storage", "net:api.github.com"]);
         let mut board = board_with_project("acme/7");
         assert_eq!(run_once(&host, &mut board).unwrap_err(), Failure::NotConnected);
@@ -1081,10 +1551,99 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_project_is_a_setup_prompt_not_a_network_error() {
-        let host = host_with(vec![page("", false, "")]);
+    fn a_missing_repository_is_a_setup_prompt_not_a_network_error() {
+        let host = host_with(Vec::new());
         let mut board = Board::new();
-        assert_eq!(run_once(&host, &mut board).unwrap_err(), Failure::NotConnected);
+        assert_eq!(run(&mut board, now(), "", None, &mut |_| {}).unwrap_err(), Failure::NotConnected);
+        assert!(host.requests().is_empty(), "an empty repository hint cannot be looked up");
+    }
+
+    #[test]
+    fn repository_issues_map_state_and_labels_to_columns() {
+        let issues = [
+            repo_issue(1, "OPEN", &[]),
+            repo_issue(2, "OPEN", &["in progress"]),
+            repo_issue(3, "CLOSED", &["in progress"]),
+        ]
+        .join(",");
+        let host = host_with(vec![repo_issues_page(&issues, 3, false, "")]);
+        let mut board = Board::new();
+        let counts = run(&mut board, now(), "acme/api", None, &mut |_| {}).unwrap();
+        assert_eq!(counts.pages, 1);
+        assert_eq!(board.tasks.len(), 3);
+        assert_eq!(board.tasks[0].status, Status::Todo, "an open issue without a doing label");
+        assert_eq!(board.tasks[1].status, Status::Doing, "an open issue labelled in progress");
+        assert_eq!(board.tasks[2].status, Status::Done, "a closed issue ignores its old label");
+        assert_eq!(board.sync.config.project_title.as_deref(), Some("acme/api"));
+        assert!(board.sync.config.project_id.is_none(), "a repository source has no project id");
+        assert_eq!(host.requests().len(), 1);
+        let requests = host.requests();
+        let body = String::from_utf8_lossy(requests[0].body.as_ref().unwrap()).to_owned();
+        assert!(body.contains("issues"), "the repository issue connection is queried: {body}");
+    }
+
+    #[test]
+    fn repository_issues_use_the_repository_list() {
+        let api = repo_issues_page(&repo_issue(1, "OPEN", &[]), 1, false, "");
+        let web = repo_issues_page(&repo_issue(2, "CLOSED", &[]), 1, false, "");
+        let _host = host_with(vec![api, web]);
+        let mut board = Board::new();
+        // Either form is a repository entry: a URL or `owner/repo`.
+        board.sync.config.repo_filter = "https://github.com/acme/api, acme/web".into();
+        let counts = run(&mut board, now(), "", None, &mut |_| {}).unwrap();
+        assert_eq!(counts.pages, 2);
+        assert_eq!(board.tasks.len(), 2);
+        assert_eq!(board.tasks[0].external.as_ref().unwrap().repo, "acme/api");
+        assert_eq!(board.tasks[1].external.as_ref().unwrap().repo, "acme/web");
+        assert_eq!(board.tasks[1].status, Status::Done);
+        assert_eq!(board.sync.config.project_title.as_deref(), Some("acme/api, acme/web"));
+    }
+
+    #[test]
+    fn a_repository_url_in_the_project_field_pulls_that_repository() {
+        let host = host_with(vec![repo_issues_page(&repo_issue(3, "OPEN", &["in progress"]), 1, false, "")]);
+        let mut board = Board::new();
+        // The mistake the setting must forgive: a repository URL pasted where
+        // a Projects v2 URL or `owner/number` was expected.
+        board.sync.config.project = "https://github.com/acme/api".into();
+        let counts = run(&mut board, now(), "", None, &mut |_| {}).unwrap();
+        assert_eq!(counts.added, 1);
+        assert_eq!(board.tasks[0].status, Status::Doing);
+        assert_eq!(board.sync.config.project_title.as_deref(), Some("acme/api"));
+        let requests = host.requests();
+        let body = String::from_utf8_lossy(requests[0].body.as_ref().unwrap()).to_owned();
+        assert!(body.contains(r#""owner":"acme""#) && body.contains(r#""name":"api""#), "{body}");
+    }
+
+    #[test]
+    fn a_closed_issue_moves_to_done_and_is_not_detached() {
+        let open = repo_issues_page(&repo_issue(7, "OPEN", &[]), 1, false, "");
+        let closed = repo_issues_page(&repo_issue(7, "CLOSED", &[]), 1, false, "");
+        let _host = host_with(vec![open, closed]);
+        let mut board = Board::new();
+        run(&mut board, now(), "acme/api", None, &mut |_| {}).unwrap();
+        assert_eq!(board.tasks[0].status, Status::Todo);
+        run(&mut board, now(), "acme/api", None, &mut |_| {}).unwrap();
+        assert_eq!(board.tasks.len(), 1, "the same issue updates the same card");
+        assert_eq!(board.tasks[0].status, Status::Done);
+        assert!(!board.tasks[0].external.as_ref().unwrap().detached, "closed issues are part of the pull");
+    }
+
+    #[test]
+    fn repository_issues_over_the_item_cap_are_refused() {
+        let _host = host_with(vec![repo_issues_page("", 1200, false, "")]);
+        let mut board = Board::new();
+        assert_eq!(run(&mut board, now(), "acme/api", None, &mut |_| {}).unwrap_err(), Failure::TooLarge);
+        assert!(board.tasks.is_empty());
+    }
+
+    #[test]
+    fn a_token_without_the_project_scope_is_a_bad_token_not_an_unreachable_host() {
+        let scope = r#"{"errors":[{"message":"Your token has not been granted the required scopes to execute this query. The 'projectsV2' field requires one of the following scopes: ['read:project']"}]}"#;
+        let _host = host_with(vec![scope.to_owned()]);
+        let mut board = Board::new();
+        board.sync.config.project = "acme/7".into();
+        assert_eq!(run(&mut board, now(), "", None, &mut |_| {}).unwrap_err(), Failure::Auth);
     }
 
     #[test]
@@ -1115,6 +1674,31 @@ mod tests {
         let mut board = board_with_project("acme/7");
         assert_eq!(run_once(&host, &mut board).unwrap_err(), Failure::TooLarge);
         assert!(board.tasks.is_empty());
+    }
+
+    #[test]
+    fn a_picked_repository_replaces_the_settings_list_instead_of_joining_it() {
+        let repos = repository_list("acme/api, acme/web", "acme/fallback", Some("acme/attached")).unwrap();
+        assert_eq!(repos, ["acme/attached"]);
+        let repos = repository_list("acme/api, acme/web", "acme/fallback", None).unwrap();
+        assert_eq!(repos, ["acme/api", "acme/web"]);
+        let repos = repository_list("", "acme/fallback", None).unwrap();
+        assert_eq!(repos, ["acme/fallback"]);
+    }
+
+    #[test]
+    fn an_attached_projects_git_config_names_its_github_repository() {
+        let config = r#"
+[core]
+    repositoryformatversion = 0
+[remote "upstream"]
+    url = https://github.com/acme/web.git
+[remote "origin"]
+    url = git@github.com:acme/api.git
+"#;
+        assert_eq!(repo_from_git_config(config).as_deref(), Some("acme/api"));
+        let elsewhere = "[remote \"origin\"]\n\turl = https://example.com/acme/api.git\n";
+        assert_eq!(repo_from_git_config(elsewhere), None);
     }
 }
 

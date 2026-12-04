@@ -1,10 +1,10 @@
 id = "open-task"
 name = "Task Board"
-version = "0.2.4"
-description = "A local task board: title, details and status per card, a scheduled execution time, one-click hand-off to the coding agent, and a button that pulls GitHub Projects v2 issues into its columns."
+version = "0.2.8"
+description = "A local task board: title, details and status per card, a scheduled execution time, one-click hand-off to the coding agent, and a button that pulls a GitHub Projects v2 board or the repository's issues into its columns."
 authors = ["open-task contributors"]
 license = "MIT"
-change-notes = "0.2.3 — column order is now yours and it persists: drop a card between two others (within a column or across columns) and that place is saved in .openidea/open-task/board.json, with an insertion line showing where it will land; dragging lifts the card with a shadow and tilt, highlights the whole target column with a dashed frame, and settles it into place. Older boards get their existing order once, so nothing jumps. 0.2.4 — the board docks at the bottom with its button in the lower-left tool window bar instead of the main toolbar, and the button's icon draws again."
+change-notes = "0.2.8 — with several projects open or folders attached, the cloud button first shows a repository menu and remembers the pick per board, so a pull follows the current project's GitHub issues instead of another project's; the check-mark button beside it reopens the menu, and a checkout the IDE does not expose can be entered as owner/repo. Repository issues go to Todo/Doing/Done by state and progress labels; fill in the Projects v2 board field to pull a board instead. The GitHub token is a declared secret under Settings › Plugins › Task Board › Secrets and stays in the system credential store; the plugin never reads it."
 categories = ["tools", "ai"]
 icon = "icons/plugin.svg"
 icon-dark = "icons/plugin-dark.svg"
@@ -19,13 +19,23 @@ activation = ["on-view:board", "on-startup-finished", "on-schedule:60"]
 # the first project imports.
 required = ["storage", "project.read", "project.write"]
 # All optional: without them the board is a plain local board and the GitHub
-# button offers to connect instead of failing.
+# button names the missing grant instead of failing.
 optional = ["ide.commands", "secrets", "vcs.read", "net:api.github.com"]
 
 # Settings › Plugins › Task Board: the project a pull reads and the repositories
-# it takes. The token is a secret, asked for through a dialog, never a setting.
+# it takes. The token is not a setting: it is the declared secret below, which
+# the same settings page shows as a password field.
 [contributes.settings]
 schema = "settings.json"
+
+# A declared secret (API 1.4): Settings › Plugins › Task Board lists it under
+# Secrets. The user's value goes to the OS credential store (Windows Credential
+# Manager, macOS Keychain or the Linux Secret Service) and the plugin never
+# reads it: requests carry `{{secret:github_token}}` and the IDE fills it in.
+[[contributes.secrets]]
+name = "github_token"
+label = "GitHub token"
+description = "A token that can read the issues and, when a Projects v2 board is selected, the project: a classic PAT needs the repo scope (add read:project only for a project board); a fine-grained token needs Repository › Issues: Read (add Organization › Projects: Read only for a project board). Stored in the system credential store; the plugin can only ask whether it is set and send it with its requests, never read it."
 
 [[contributes.views]]
 id = "board"

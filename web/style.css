@@ -603,6 +603,114 @@ body.is-dragging .card {
   }
 }
 
+/* --------------------------------------------------------- sync source menu */
+
+/* The cloud button's source list: same surface as the card menu, wider so a
+   repository and its local folder stay on one line. */
+.sync-menu {
+  width: 272px;
+  max-height: min(360px, calc(100vh - 24px));
+  overflow-y: auto;
+}
+
+.sync-menu__title {
+  padding: 4px 8px 2px;
+  color: var(--text-strong);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sync-menu__hint {
+  padding: 0 8px 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.sync-menu__item {
+  height: auto;
+  min-height: 38px;
+  padding: 5px 8px;
+  gap: 6px;
+  white-space: normal;
+}
+
+.sync-menu__check {
+  display: flex;
+  flex: 0 0 14px;
+  color: var(--text-strong);
+}
+
+.sync-menu__check svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.sync-menu__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sync-menu__label {
+  overflow: hidden;
+  color: var(--text-strong);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sync-menu__repo {
+  overflow: hidden;
+  color: var(--text-muted);
+  font: 400 10px / 1.4 var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sync-menu__manual {
+  display: flex;
+  gap: 4px;
+  padding: 4px 6px 2px;
+}
+
+.sync-menu__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-input);
+  color: var(--text);
+  font: 400 11px / 1 var(--mono);
+  outline: none;
+}
+
+.sync-menu__input:focus {
+  border-color: var(--focus);
+}
+
+.sync-menu__go {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  cursor: default;
+}
+
+.sync-menu__go:hover,
+.sync-menu__go:focus {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+
 /* ------------------------------------------------------ delete confirmation */
 
 /* The board's own alert: a dimmed layer and a small panel, so deleting a card

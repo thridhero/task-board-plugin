@@ -213,6 +213,10 @@ pub struct SyncConfig {
     pub project: String,
     /// `owner/repo` entries, comma separated; empty means every repository.
     pub repo_filter: String,
+    /// The repository picked from the sync-source menu for this board. Empty
+    /// follows the open project's GitHub remote; a picked repository wins over
+    /// `repo_filter` so a board never pulls another project's issues by accident.
+    pub repo: String,
     /// Resolved once and reused: the project's node id.
     pub project_id: Option<String>,
     pub project_title: Option<String>,
