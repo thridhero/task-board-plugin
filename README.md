@@ -118,7 +118,7 @@ The board is a **bottom tool window**, usually only about 380px tall, where a fo
 ## Data and permissions
 
 - Tasks live **in the project**: `<project root>/.openidea/open-task/board.json`, one file per project, up to 500 tasks. Writes go through `project.write` (which creates the missing `.openidea/open-task/` directory), and **uninstalling the plugin does not delete it**; after reinstalling and opening the same project the board is back. The file is inside the project, so it travels with project sync/commits — add it to `.gitignore` if you do not want it in Git.
-- Windows without an open project still use plugin storage (`storage`, key `board`). The first time the board is opened in a project after upgrading, the old global board is **imported into that project and the global copy is deleted**; from then on the project file is authoritative, and other projects start with an empty board.
+- Windows without an open project still use plugin storage (`storage`, key `board`). The first time the board is opened in a project after upgrading, the old global board is **imported into that project and the global copy is deleted**; from then on the project file is authoritative, and other projects start with an empty board. Background checks (the status bar and the scheduled reminders) only read what is on disk: they never import the old board into a project that did not open it.
 - Screenshots still live in the plugin's private directory (`host::fs::plugin_dir()`, named `shot-<task id>-<time>.png`), surviving restarts and updates, but **removed when the plugin is uninstalled**; the board file only holds compact `open-task:` references, and a lost image shows **Screenshot unavailable**.
 - Permissions: `storage`, `project.read` and `project.write` are **required** (`project.write` is **high-risk**: it lets the plugin create/replace files inside the project); `ide.commands`, `secrets`, `vcs.read` and `net:api.github.com` are **optional**. Without `ide.commands` the board works as usual and only the send button asks you to grant it under **Settings › Plugins**; without `net:api.github.com` or `secrets` the GitHub button names the missing grant instead of retrying in a loop.
 - The token lives in the **system credential store** through the declared secret; `settings.json` and the board file never hold it — the board file only holds repository names, issue numbers and the source name. It survives restarts and plugin updates, and uninstalling the plugin removes it.
@@ -162,12 +162,12 @@ The community marketplace lists plugins through the [l0ng-ai/openidea-plugins](h
 ```powershell
 # every release, from the repository root (the key was created once, outside the repository):
 scripts\build.ps1
-openidea-plugin pack . --key <path to>\thridhero.key --publisher thridhero
-openidea-plugin check dist\thridhero.open-task-0.2.9.oiplugin
-shasum -a 256 dist\thridhero.open-task-0.2.9.oiplugin
+openidea-plugin pack . --key <path to>\thridhero.key --publisher thridhero --out dist\thridhero.open-task-0.2.10.oiplugin
+openidea-plugin check dist\thridhero.open-task-0.2.10.oiplugin
+shasum -a 256 dist\thridhero.open-task-0.2.10.oiplugin
 ```
 
-Attach the package to a release tagged after its version (`v0.2.9`), then add a `[[versions]]` table with the package URL and SHA-256 to `plugins/thridhero.open-task.toml` in the registry. `publishers/thridhero.toml` already lists this key. Publisher keys and `.oiplugin` packages never enter the repository.
+Attach the package to a release tagged after its version (`v0.2.10`), then add a `[[versions]]` table with the package URL and SHA-256 to `plugins/thridhero.open-task.toml` in the registry. `publishers/thridhero.toml` already lists this key. Publisher keys and `.oiplugin` packages never enter the repository.
 
 ## Pages and dev scripts
 

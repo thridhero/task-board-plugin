@@ -104,7 +104,14 @@ impl TaskBoard {
     /// own instance. The Settings page is re-read here too: a project typed in
     /// while the board is open is picked up by the next click instead of waiting
     /// for a reload.
-    fn sync(&mut self, project: Option<Project>) -> i64 {
+    ///
+    /// `adopt_legacy` is true only for a board-open action (the `open` /
+    /// `new-task` commands and an event from the board view): a project without
+    /// a board file then takes over the legacy global board once. Background
+    /// checks and page-independent commands pass false and read with
+    /// [`store::peek`], so a tick can never move the old board into a project
+    /// the user did not open it in.
+    fn sync(&mut self, project: Option<Project>, adopt_legacy: bool) -> i64 {
         self.project = project;
         if let Some(project) = &self.project {
             match project.root() {
@@ -118,7 +125,11 @@ impl TaskBoard {
         } else {
             self.scope.clear();
         }
-        self.board = store::load(self.project.as_ref());
+        self.board = if adopt_legacy {
+            store::load(self.project.as_ref())
+        } else {
+            store::peek(self.project.as_ref())
+        };
         self.apply_settings();
         now_ms()
     }
@@ -131,7 +142,7 @@ impl TaskBoard {
             Ok(()) => true,
             Err(error) => {
                 host::log(LogLevel::Warn, &format!("open-task: could not save the board: {error}"));
-                self.board = store::load(self.project.as_ref());
+                self.board = store::peek(self.project.as_ref());
                 self.toast("error", &i18n::t("msg.error.storage"));
                 self.post_state();
                 false
@@ -297,12 +308,12 @@ impl TaskBoard {
         match host::projects() {
             Ok(projects) if !projects.is_empty() => {
                 for project in &projects {
-                    let board = store::load(Some(project));
+                    let board = store::peek(Some(project));
                     Self::remind_board(Some(project), board, now, &tag);
                 }
             }
             _ => {
-                let board = store::load(None);
+                let board = store::peek(None);
                 Self::remind_board(None, board, now, &tag);
             }
         }
@@ -873,7 +884,7 @@ fn project_repo(project: Option<&Project>) -> String {
 impl Plugin for TaskBoard {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
         self.grants = ctx.capabilities.clone();
-        self.sync(None);
+        self.sync(None, false);
         self.locale = host::locale();
         self.publish_status();
         self.announce_once();
@@ -881,7 +892,10 @@ impl Plugin for TaskBoard {
     }
 
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-        let now = self.sync(ctx.project());
+        // Only the two commands that bring the board up adopt the legacy
+        // board; the others read what is stored and never move it.
+        let adopt_legacy = matches!(id, "open" | "new-task");
+        let now = self.sync(ctx.project(), adopt_legacy);
         let tag = host::locale();
         self.refresh_locale();
         match id {
@@ -984,7 +998,11 @@ impl Views for TaskBoard {
             return Ok(());
         }
         let closed = event.closed();
-        let now = self.sync(ctx.project());
+        // A live board page is the board being open: this is where a project
+        // without a board file takes over the legacy global board. The dialog
+        // only reads.
+        let adopt_legacy = view == VIEW && !closed;
+        let now = self.sync(ctx.project(), adopt_legacy);
         let tag = host::locale();
         self.refresh_locale();
         if view == DETAIL && closed {
@@ -2216,6 +2234,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    /* -------------------------------------------------- legacy board adoption */
+
+    /// The legacy (no-project) board with one task that is already due.
+    fn legacy_board_with_overdue_task() -> Board {
+        let mut board = Board::new();
+        board
+            .create(
+                now_ms(),
+                TaskFields {
+                    title: "Old task".into(),
+                    execute_at: Some(now_ms() - 60_000),
+                    ..TaskFields::default()
+                },
+            )
+            .unwrap();
+        board
+    }
+
+    #[test]
+    fn a_scheduled_tick_does_not_move_the_legacy_board_into_a_project() {
+        let host = test_host();
+        host.add_project("/project/b");
+        store::save(None, &legacy_board_with_overdue_task()).unwrap();
+
+        let mut plugin = activate(&host);
+        Plugin::handle_events(&mut plugin, &[Event::Scheduled], &host.invocation());
+
+        assert!(host.storage().get(store::KEY).is_some(), "the legacy board stays where it is");
+        assert!(host.storage().get(store::MIGRATED).is_none(), "no project took it over");
+        let project = host.invocation().project().expect("mock project");
+        assert!(
+            project.read_file(store::PROJECT_FILE).is_err(),
+            "no board file was written into a project"
+        );
+        assert!(host.notifications().is_empty(), "a project without a board has nothing to remind");
+    }
+
+    #[test]
+    fn opening_the_board_adopts_the_legacy_board_once() {
+        let host = test_host();
+        store::save(None, &legacy_board_with_overdue_task()).unwrap();
+
+        let mut plugin = activate(&host);
+        Plugin::run_command(&mut plugin, "open", &host.invocation(), None).unwrap();
+
+        let project = host.invocation().project().expect("mock project");
+        let written: Board = serde_json::from_str(&project.read_file(store::PROJECT_FILE).unwrap()).unwrap();
+        assert_eq!(
+            written.tasks.len(),
+            1,
+            "the project the board was opened in takes the legacy tasks"
+        );
+        assert!(host.storage().get(store::KEY).is_none(), "the global copy is gone");
+        assert!(host.storage().get(store::MIGRATED).is_some());
     }
 }
 

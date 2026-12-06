@@ -21,6 +21,9 @@ pub const MIGRATED: &str = "board-migrated";
 ///
 /// A project without a board file imports the legacy global board once; after
 /// that the project file is the authority and the global copy is removed.
+/// Only a board-open action calls this (the `open` / `new-task` commands and an
+/// event from the board view): background checks and page-independent commands
+/// use [`peek`], so a scheduled tick never moves the old board.
 pub fn load(project: Option<&Project>) -> Board {
     match project {
         Some(project) => load_project(project),

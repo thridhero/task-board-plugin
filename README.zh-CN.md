@@ -118,7 +118,7 @@
 ## 数据与权限
 
 - 任务存在**项目里**：`<项目根>/.openidea/open-task/board.json`，一个项目一份，最多 500 个任务。写入用 `project.write`（它会创建缺失的 `.openidea/open-task/` 目录），**卸载插件不会删它**；重装后打开同一个项目，看板就回来。文件在项目里，会随项目同步/提交，不想进 Git 就在 `.gitignore` 里忽略它。
-- 没有打开项目的窗口仍用插件存储（`storage`，键 `board`）。升级后第一次在某个项目打开看板时，旧的全局看板会**导入这个项目并删除全局副本**；之后以项目文件为准，别的项目从空看板开始。
+- 没有打开项目的窗口仍用插件存储（`storage`，键 `board`）。升级后第一次在某个项目打开看板时，旧的全局看板会**导入这个项目并删除全局副本**；之后以项目文件为准，别的项目从空看板开始。状态栏和定时提醒这类后台检查只读取磁盘上已有的看板：不会把旧看板导入到某个没打开过看板的项目。
 - 截图仍在插件私有目录（`host::fs::plugin_dir()`，名字 `shot-<任务 id>-<时间>.png`），跨重启/更新保留，但**卸载插件会一起删除**；看板文件里只有紧凑的 `open-task:` 引用，截图丢了预览会显示「截图已不在」。
 - 权限：`storage`、`project.read`、`project.write` **必需**（`project.write` 是**高风险**：允许插件在项目内创建/替换文件）；`ide.commands`、`secrets`、`vcs.read`、`net:api.github.com` 是**可选**。拒绝 `ide.commands` 时看板照常可用，只是发送按钮会提示去 **设置 › 插件** 授权；不授权 `net:api.github.com` 或 `secrets`，GitHub 按钮会提示缺哪个授权而不是重试轰炸。
 - 令牌通过声明的密钥存在**系统凭证存储**里；`settings.json` 和看板文件都不会有它——看板文件只保存仓库名、issue 编号和来源名称。它跨重启、跨插件更新保留，卸载插件时才删除。
@@ -162,12 +162,12 @@ scripts\build.ps1 -SkipTest
 ```powershell
 # 每次发布，在仓库根目录执行（私钥只在仓库之外创建过一次）：
 scripts\build.ps1
-openidea-plugin pack . --key <thridhero.key 的路径> --publisher thridhero
-openidea-plugin check dist\thridhero.open-task-0.2.9.oiplugin
-shasum -a 256 dist\thridhero.open-task-0.2.9.oiplugin
+openidea-plugin pack . --key <thridhero.key 的路径> --publisher thridhero --out dist\thridhero.open-task-0.2.10.oiplugin
+openidea-plugin check dist\thridhero.open-task-0.2.10.oiplugin
+shasum -a 256 dist\thridhero.open-task-0.2.10.oiplugin
 ```
 
-把包挂到与版本对应的 Release（`v0.2.9`），再往登记仓库的 `plugins/thridhero.open-task.toml` 增加一条 `[[versions]]`，写上包的下载地址与 SHA-256。`publishers/thridhero.toml` 里已经登记了这把公钥。私钥和 `.oiplugin` 包都不要提交进仓库。
+把包挂到与版本对应的 Release（`v0.2.10`），再往登记仓库的 `plugins/thridhero.open-task.toml` 增加一条 `[[versions]]`，写上包的下载地址与 SHA-256。`publishers/thridhero.toml` 里已经登记了这把公钥。私钥和 `.oiplugin` 包都不要提交进仓库。
 
 ## 页面与 Dev 脚本
 
